@@ -36,6 +36,70 @@ const macos = switch (builtin.os.tag) {
     else => void,
 };
 
+const RelativeLineNumbers = struct {
+    cursor_y: terminal.size.CellCountInt,
+    width: terminal.size.CellCountInt,
+};
+
+fn relativeLineNumberWidth(rows: usize) terminal.size.CellCountInt {
+    var max = if (rows > 0) rows - 1 else 0;
+    var digits: terminal.size.CellCountInt = 1;
+    while (max >= 10) {
+        max /= 10;
+        digits += 1;
+    }
+
+    return digits + 1;
+}
+
+fn relativeLineNumberCodepoint(
+    numbers: RelativeLineNumbers,
+    y: terminal.size.CellCountInt,
+    x: terminal.size.CellCountInt,
+) ?u21 {
+    if (x >= numbers.width) return null;
+
+    const digits = numbers.width - 1;
+    if (x == digits) return ' ';
+
+    const distance: terminal.size.CellCountInt = if (y >= numbers.cursor_y)
+        y - numbers.cursor_y
+    else
+        numbers.cursor_y - y;
+
+    var value = distance;
+    var digit_count: terminal.size.CellCountInt = 1;
+    while (value >= 10) {
+        value /= 10;
+        digit_count += 1;
+    }
+
+    const start = digits - digit_count;
+    if (x < start) return ' ';
+
+    const digit_index = x - start;
+    var divisor: terminal.size.CellCountInt = 1;
+    var i: terminal.size.CellCountInt = digit_count - digit_index - 1;
+    while (i > 0) : (i -= 1) divisor *= 10;
+
+    return '0' + @as(u21, @intCast((distance / divisor) % 10));
+}
+
+test "relative line number codepoints" {
+    const testing = std.testing;
+
+    const numbers: RelativeLineNumbers = .{
+        .cursor_y = 10,
+        .width = relativeLineNumberWidth(40),
+    };
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 3), numbers.width);
+    try testing.expectEqual(@as(?u21, ' '), relativeLineNumberCodepoint(numbers, 8, 0));
+    try testing.expectEqual(@as(?u21, '2'), relativeLineNumberCodepoint(numbers, 8, 1));
+    try testing.expectEqual(@as(?u21, ' '), relativeLineNumberCodepoint(numbers, 8, 2));
+    try testing.expectEqual(@as(?u21, '0'), relativeLineNumberCodepoint(numbers, 10, 1));
+    try testing.expectEqual(@as(?u21, null), relativeLineNumberCodepoint(numbers, 10, 3));
+}
+
 const DisplayLink = switch (builtin.os.tag) {
     .macos => *macos.video.DisplayLink,
     else => void,
@@ -1157,6 +1221,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 links: terminal.RenderState.CellSet,
                 mouse: renderer.State.Mouse,
                 preedit: ?renderer.State.Preedit,
+                scrollback: ?renderer.State.Scrollback,
                 scrollbar: terminal.Scrollbar,
                 overlay_features: []const Overlay.Feature,
             };
@@ -1274,6 +1339,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .links = links,
                     .mouse = state.mouse,
                     .preedit = preedit,
+                    .scrollback = state.scrollback,
                     .scrollbar = scrollbar,
                     .overlay_features = overlay_features,
                 };
@@ -1363,6 +1429,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // Build our GPU cells
                 self.rebuildCells(
                     critical.preedit,
+                    critical.scrollback,
                     renderer.cursorStyle(&self.terminal_state, .{
                         .preedit = critical.preedit != null,
                         .focused = self.focused,
@@ -2307,6 +2374,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         fn rebuildCells(
             self: *Self,
             preedit: ?renderer.State.Preedit,
+            scrollback: ?renderer.State.Scrollback,
             cursor_style_: ?renderer.CursorStyle,
             links: *const terminal.RenderState.CellSet,
         ) Allocator.Error!void {
@@ -2320,14 +2388,50 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             //     std.log.warn("[rebuildCells time] {}\t{}", .{start_micro, end.since(start) / std.time.ns_per_us});
             // }
 
+            // Get our row data from our state.
+            const row_data = state.row_data.slice();
+            const row_raws = row_data.items(.raw);
+            const row_cells = row_data.items(.cells);
+            const row_dirty = row_data.items(.dirty);
+            const row_selection = row_data.items(.selection);
+            const row_highlights = row_data.items(.highlights);
+            const state_row_len: usize = @min(
+                @as(usize, state.rows),
+                row_raws.len,
+            );
+
+            const relative_line_numbers: ?RelativeLineNumbers = numbers: {
+                const scrollback_v = scrollback orelse break :numbers null;
+                for (row_data.items(.pin)[0..state_row_len], 0..) |pin, y| {
+                    if (pin.node == scrollback_v.cursor.node and
+                        pin.y == scrollback_v.cursor.y)
+                    {
+                        break :numbers .{
+                            .cursor_y = @intCast(y),
+                            .width = relativeLineNumberWidth(state_row_len),
+                        };
+                    }
+                }
+
+                break :numbers null;
+            };
+            const gutter_cols: terminal.size.CellCountInt = if (relative_line_numbers) |numbers|
+                numbers.width
+            else
+                0;
+            const desired_columns: renderer.GridSize.Unit = @intCast(@min(
+                @as(u32, state.cols) + @as(u32, gutter_cols),
+                std.math.maxInt(renderer.GridSize.Unit),
+            ));
+
             const grid_size_diff =
                 self.cells.size.rows != state.rows or
-                self.cells.size.columns != state.cols;
+                self.cells.size.columns != desired_columns;
 
             if (grid_size_diff) {
                 var new_size = self.cells.size;
                 new_size.rows = state.rows;
-                new_size.columns = state.cols;
+                new_size.columns = desired_columns;
                 try self.cells.resize(self.alloc, new_size);
 
                 // Update our uniforms accordingly, otherwise
@@ -2335,7 +2439,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.uniforms.grid_size = .{ new_size.columns, new_size.rows };
             }
 
-            const rebuild = state.dirty == .full or grid_size_diff;
+            self.updateScreenSizeUniforms();
+
+            const rebuild = state.dirty == .full or
+                grid_size_diff or
+                relative_line_numbers != null;
             if (rebuild) {
                 // If we are doing a full rebuild, then we clear the entire cell buffer.
                 self.cells.reset();
@@ -2361,20 +2469,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // working terminal state, even if incorrect.
             errdefer comptime unreachable;
 
-            // Get our row data from our state
-            const row_data = state.row_data.slice();
-            const row_raws = row_data.items(.raw);
-            const row_cells = row_data.items(.cells);
-            const row_dirty = row_data.items(.dirty);
-            const row_selection = row_data.items(.selection);
-            const row_highlights = row_data.items(.highlights);
-
             // If our cell contents buffer is shorter than the screen viewport,
             // we render the rows that fit, starting from the bottom. If instead
             // the viewport is shorter than the cell contents buffer, we align
             // the top of the viewport with the top of the contents buffer.
             const row_len: usize = @min(
-                state.rows,
+                state_row_len,
                 self.cells.size.rows,
             );
 
@@ -2432,6 +2532,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     selection,
                     highlights,
                     links,
+                    relative_line_numbers,
+                    gutter_cols,
                 ) catch |err| {
                     // This should never happen except under exceptional
                     // scenarios. In this case, we don't want to corrupt
@@ -2514,6 +2616,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     &state.cursor,
                     style,
                     cursor_color,
+                    gutter_cols,
                 );
 
                 // If the cursor is visible then we set our uniforms.
@@ -2525,8 +2628,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         // to move back one cell. The saturate is to ensure we don't
                         // overflow but this shouldn't happen with well-formed input.
                         switch (wide) {
-                            .narrow, .spacer_head, .wide => cursor_vp.x,
-                            .spacer_tail => cursor_vp.x -| 1,
+                            .narrow, .spacer_head, .wide => cursor_vp.x + gutter_cols,
+                            .spacer_tail => (cursor_vp.x -| 1) + gutter_cols,
                         },
                         @intCast(cursor_vp.y),
                     };
@@ -2584,7 +2687,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 for (preedit_v.codepoints[range.cp_offset..]) |cp| {
                     self.addPreeditCell(
                         cp,
-                        .{ .x = x, .y = range.y },
+                        .{ .x = x + gutter_cols, .y = range.y },
                         state.colors.foreground,
                     ) catch |err| {
                         log.warn("error building preedit cell, will be invalid x={} y={}, err={}", .{
@@ -2616,6 +2719,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             selection: ?[2]terminal.size.CellCountInt,
             highlights: *const std.ArrayList(terminal.RenderState.Highlight),
             links: *const terminal.RenderState.CellSet,
+            relative_line_numbers: ?RelativeLineNumbers,
+            gutter_cols: terminal.size.CellCountInt,
         ) !void {
             const state = &self.terminal_state;
 
@@ -2680,6 +2785,26 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 cells_raw[0..cells_len],
                 cells_style[0..cells_len],
             ) |x, *cell, *managed_style| {
+                const x_cell: terminal.size.CellCountInt = @intCast(x);
+                const render_x = x_cell + gutter_cols;
+
+                if (relative_line_numbers) |numbers| {
+                    if (x_cell < numbers.width) {
+                        if (relativeLineNumberCodepoint(
+                            numbers,
+                            y,
+                            x_cell,
+                        )) |cp| {
+                            try self.addLineNumberCell(
+                                cp,
+                                .{ .x = x_cell, .y = y },
+                                state.colors.foreground,
+                                if (y == numbers.cursor_y) 255 else 180,
+                            );
+                        }
+                    }
+                }
+
                 // If this cell falls within our preedit range then we
                 // skip this because preedits are setup separately.
                 if (preedit_range) |range| preedit: {
@@ -2910,7 +3035,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         break :bg_alpha 0;
                     };
 
-                    self.cells.bgCell(y, x).* = .{
+                    self.cells.bgCell(y, render_x).* = .{
                         rgb.r, rgb.g, rgb.b, bg_alpha,
                     };
                 }
@@ -2947,7 +3072,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // This improves readability when a colored underline is used
                 // which intersects parts of the text (descenders).
                 if (underline != .none) self.addUnderline(
-                    @intCast(x),
+                    render_x,
                     @intCast(y),
                     underline,
                     style.underlineColor(&state.colors.palette) orelse fg,
@@ -2959,7 +3084,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     );
                 };
 
-                if (style.flags.overline) self.addOverline(@intCast(x), @intCast(y), fg, alpha) catch |err| {
+                if (style.flags.overline) self.addOverline(render_x, @intCast(y), fg, alpha) catch |err| {
                     log.warn(
                         "error adding overline to cell, will be invalid x={} y={}, err={}",
                         .{ x, y, err },
@@ -3025,6 +3150,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         self.addGlyph(
                             @intCast(x),
                             @intCast(y),
+                            render_x,
                             state.cols,
                             cells_raw,
                             shaped_cells[shaper_cells_i],
@@ -3042,7 +3168,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // Finally, draw a strikethrough if necessary.
                 if (style.flags.strikethrough) self.addStrikethrough(
-                    @intCast(x),
+                    render_x,
                     @intCast(y),
                     fg,
                     alpha,
@@ -3158,11 +3284,50 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             });
         }
 
+        fn addLineNumberCell(
+            self: *Self,
+            cp: u21,
+            coord: terminal.Coordinate,
+            fg: terminal.color.RGB,
+            alpha: u8,
+        ) !void {
+            if (cp == ' ') return;
+
+            const render_ = self.font_grid.renderCodepoint(
+                self.alloc,
+                cp,
+                .regular,
+                .text,
+                .{
+                    .cell_width = 1,
+                    .grid_metrics = self.grid_metrics,
+                },
+            ) catch |err| {
+                log.warn("error rendering line number glyph err={}", .{err});
+                return;
+            };
+            const render = render_ orelse return;
+
+            try self.cells.add(self.alloc, .text, .{
+                .atlas = .grayscale,
+                .bools = .{ .no_min_contrast = true },
+                .grid_pos = .{ @intCast(coord.x), @intCast(coord.y) },
+                .color = .{ fg.r, fg.g, fg.b, alpha },
+                .glyph_pos = .{ render.glyph.atlas_x, render.glyph.atlas_y },
+                .glyph_size = .{ render.glyph.width, render.glyph.height },
+                .bearings = .{
+                    @intCast(render.glyph.offset_x),
+                    @intCast(render.glyph.offset_y),
+                },
+            });
+        }
+
         // Add a glyph to the specified cell.
         fn addGlyph(
             self: *Self,
             x: terminal.size.CellCountInt,
             y: terminal.size.CellCountInt,
+            render_x: terminal.size.CellCountInt,
             cols: usize,
             cell_raws: []const terminal.page.Cell,
             shaper_cell: font.shape.Cell,
@@ -3210,7 +3375,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .text => .grayscale,
                 },
                 .bools = .{ .no_min_contrast = noMinContrast(cp) },
-                .grid_pos = .{ @intCast(x), @intCast(y) },
+                .grid_pos = .{ @intCast(render_x), @intCast(y) },
                 .color = .{ color.r, color.g, color.b, alpha },
                 .glyph_pos = .{ render.glyph.atlas_x, render.glyph.atlas_y },
                 .glyph_size = .{ render.glyph.width, render.glyph.height },
@@ -3226,6 +3391,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             cursor_state: *const terminal.RenderState.Cursor,
             cursor_style: renderer.CursorStyle,
             cursor_color: terminal.color.RGB,
+            gutter_cols: terminal.size.CellCountInt,
         ) void {
             const cursor_vp = cursor_state.viewport orelse return;
 
@@ -3299,7 +3465,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.cells.setCursor(.{
                 .atlas = .grayscale,
                 .bools = .{ .is_cursor_glyph = true },
-                .grid_pos = .{ x, cursor_vp.y },
+                .grid_pos = .{ x + gutter_cols, cursor_vp.y },
                 .color = .{ cursor_color.r, cursor_color.g, cursor_color.b, alpha },
                 .glyph_pos = .{ render.glyph.atlas_x, render.glyph.atlas_y },
                 .glyph_size = .{ render.glyph.width, render.glyph.height },

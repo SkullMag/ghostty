@@ -30,6 +30,9 @@ preedit: ?Preedit = null,
 /// need about the mouse.
 mouse: Mouse = .{},
 
+/// Scrollback navigation mode renderer state.
+scrollback: ?Scrollback = null,
+
 pub const Mouse = struct {
     /// The point on the viewport where the mouse currently is. We use
     /// viewport points to avoid the complexity of mapping the mouse to
@@ -40,6 +43,11 @@ pub const Mouse = struct {
     /// This could really just be mods in general and we probably will
     /// move it out of mouse state at some point.
     mods: inputpkg.Mods = .{},
+};
+
+pub const Scrollback = struct {
+    /// Cursor pin used to anchor relative line numbers.
+    cursor: terminalpkg.Pin,
 };
 
 /// The pre-edit state. See Surface.preeditCallback for more information.
