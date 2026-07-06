@@ -257,6 +257,22 @@ extension Ghostty {
         // We need to support being a first responder so that we can get input events
         override var acceptsFirstResponder: Bool { return true }
 
+        private func scrollbackInputTrace(_ message: String) {
+            #if DEBUG
+            let url = URL(fileURLWithPath: "/tmp/ghostty-appkit-input.log")
+            guard let data = "appkit \(message)\n".data(using: .utf8) else { return }
+
+            if !FileManager.default.fileExists(atPath: url.path) {
+                FileManager.default.createFile(atPath: url.path, contents: nil)
+            }
+
+            guard let handle = try? FileHandle(forWritingTo: url) else { return }
+            _ = try? handle.seekToEnd()
+            handle.write(data)
+            try? handle.close()
+            #endif
+        }
+
         init(_ app: ghostty_app_t, baseConfig: SurfaceConfiguration? = nil, uuid: UUID? = nil) {
             self.markedText = NSMutableAttributedString()
 
@@ -1122,6 +1138,10 @@ extension Ghostty {
                 return
             }
 
+            scrollbackInputTrace(
+                "keyDown active=\(ghostty_surface_scrollback_mode_active(surface)) keyCode=\(event.keyCode) chars=\((event.characters ?? "nil").debugDescription) ignoring=\((event.charactersIgnoringModifiers ?? "nil").debugDescription) mods=\(event.modifierFlags.rawValue)"
+            )
+
             // On any keyDown event we unset our bell state
             bell = false
 
@@ -1169,6 +1189,39 @@ extension Ghostty {
             }
 
             let action = event.isARepeat ? GHOSTTY_ACTION_REPEAT : GHOSTTY_ACTION_PRESS
+
+            // Native scrollback navigation is a modal key reader. While it is
+            // active, bypass AppKit text interpretation so Vim-style sequences
+            // such as yi" are delivered as raw key events.
+            if ghostty_surface_scrollback_mode_active(surface) {
+                if let text = translationEvent.ghosttyCharacters,
+                   text.count > 0,
+                   let codepoint = text.utf8.first,
+                   codepoint >= 0x20 {
+                    scrollbackInputTrace(
+                        "keyDown bypass text active keyCode=\(event.keyCode) text=\(text.debugDescription)"
+                    )
+                    let len = text.utf8CString.count
+                    let consumed = text.withCString { ptr in
+                        ghostty_surface_scrollback_mode_text(surface, ptr, UInt(len - 1))
+                    }
+                    scrollbackInputTrace(
+                        "keyDown bypass text consumed=\(consumed) keyCode=\(event.keyCode) text=\(text.debugDescription)"
+                    )
+                    return
+                }
+
+                scrollbackInputTrace(
+                    "keyDown bypass active keyCode=\(event.keyCode) text=\((translationEvent.ghosttyCharacters ?? "nil").debugDescription)"
+                )
+                _ = keyAction(
+                    action,
+                    event: event,
+                    translationEvent: translationEvent,
+                    text: translationEvent.ghosttyCharacters
+                )
+                return
+            }
 
             // By setting this to non-nil, we note that we're in a keyDown event. From here,
             // we call interpretKeyEvents so that we can handle complex input such as Korean
@@ -1321,6 +1374,11 @@ extension Ghostty {
 
         /// Special case handling for some control keys
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            let active = self.surface.map { ghostty_surface_scrollback_mode_active($0) } ?? false
+            scrollbackInputTrace(
+                "performKeyEquivalent active=\(active) type=\(event.type.rawValue) keyCode=\(event.keyCode) chars=\((event.characters ?? "nil").debugDescription) ignoring=\((event.charactersIgnoringModifiers ?? "nil").debugDescription) mods=\(event.modifierFlags.rawValue)"
+            )
+
             // We only care about key down events. It might not even be possible
             // to receive any other event type here.
             guard event.type == .keyDown else { return false }
@@ -1498,6 +1556,9 @@ extension Ghostty {
             composing: Bool = false
         ) -> Bool {
             guard let surface = self.surface else { return false }
+            scrollbackInputTrace(
+                "keyAction active=\(ghostty_surface_scrollback_mode_active(surface)) action=\(action.rawValue) keyCode=\(event.keyCode) text=\((text ?? "nil").debugDescription) composing=\(composing)"
+            )
 
             var key_ev = event.ghosttyKeyEvent(action, translationMods: translationEvent?.modifierFlags)
             key_ev.composing = composing
@@ -2082,6 +2143,11 @@ extension Ghostty.SurfaceView: NSTextInputClient {
         default:
             return
         }
+
+        let active = self.surface.map { ghostty_surface_scrollback_mode_active($0) } ?? false
+        scrollbackInputTrace(
+            "insertText active=\(active) chars=\(chars.debugDescription) accumulator=\(keyTextAccumulator != nil)"
+        )
 
         // If insertText is called, our preedit must be over.
         unmarkText()

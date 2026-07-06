@@ -657,6 +657,14 @@ pub const Action = union(enum) {
     ///     process is not running
     toggle_readonly,
 
+    /// Enter scrollback mode for the current surface.
+    ///
+    /// Scrollback mode is a native, read-only, Vim-like navigation mode for
+    /// terminal output. While active, keys are consumed by Ghostty and are not
+    /// sent to the running application. It supports visual and visual block
+    /// selections over the terminal scrollback.
+    enter_scrollback_mode,
+
     /// Resize the current split in the specified direction and amount in
     /// pixels. The two arguments should be joined with a comma (`,`),
     /// like in `resize_split:up,10`.
@@ -1429,6 +1437,7 @@ pub const Action = union(enum) {
             .goto_window,
             .toggle_split_zoom,
             .toggle_readonly,
+            .enter_scrollback_mode,
             .resize_split,
             .equalize_splits,
             .inspector,
@@ -4549,6 +4558,16 @@ test "parse: copy to clipboard explicit" {
         try testing.expect(binding.action == .copy_to_clipboard);
         try testing.expectEqual(Action.CopyToClipboard.html, binding.action.copy_to_clipboard);
     }
+}
+
+test "parse: enter scrollback mode" {
+    const binding = try parseSingle("a=enter_scrollback_mode");
+    try std.testing.expect(binding.action == .enter_scrollback_mode);
+
+    const cmd_shift = try parseSingle("cmd+shift+h=enter_scrollback_mode");
+    try std.testing.expect(cmd_shift.action == .enter_scrollback_mode);
+    try std.testing.expect(cmd_shift.trigger.mods.super);
+    try std.testing.expect(cmd_shift.trigger.mods.shift);
 }
 
 test "parse: write screen file no format" {

@@ -1812,6 +1812,23 @@ pub const CAPI = struct {
         return true;
     }
 
+    /// Returns true when the surface is in native scrollback navigation mode.
+    export fn ghostty_surface_scrollback_mode_active(surface: *Surface) bool {
+        return surface.core_surface.scrollbackModeActive();
+    }
+
+    /// Send raw text to native scrollback navigation mode.
+    export fn ghostty_surface_scrollback_mode_text(
+        surface: *Surface,
+        ptr: [*]const u8,
+        len: usize,
+    ) bool {
+        return surface.core_surface.scrollbackModeTextCallback(ptr[0..len]) catch |err| {
+            log.warn("error processing scrollback mode text err={}", .{err});
+            return false;
+        };
+    }
+
     /// Send raw text to the terminal. This is treated like a paste
     /// so this isn't useful for sending escape sequences. For that,
     /// individual key input should be used.

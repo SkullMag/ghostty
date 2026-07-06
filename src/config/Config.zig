@@ -7040,6 +7040,11 @@ pub const Keybinds = struct {
                 .{ .scroll_to_selection = {} },
                 .{ .performable = true },
             );
+            try self.set.put(
+                alloc,
+                .{ .key = .{ .unicode = 'h' }, .mods = .{ .super = true, .shift = true } },
+                .enter_scrollback_mode,
+            );
 
             // Semantic prompts
             try self.set.put(

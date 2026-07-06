@@ -173,6 +173,9 @@ command_timer: ?std.time.Instant = null,
 /// Search state
 search: ?Search = null,
 
+/// Native scrollback navigation mode state.
+scrollback_mode: ?ScrollbackMode = null,
+
 /// Used to rate limit BEL handling.
 last_bell_time: ?std.time.Instant = null,
 
@@ -214,6 +217,552 @@ const Search = struct {
         self.state.deinit();
     }
 };
+
+/// State for native scrollback navigation mode.
+const ScrollbackMode = struct {
+    cursor: *terminal.Pin,
+    anchor: *terminal.Pin,
+    mode: Mode = .normal,
+    count: usize = 0,
+    pending_g: bool = false,
+    pending_yank: ?PendingYank = null,
+    pending_char_motion: ?PendingCharMotion = null,
+    pending_text_object: ?PendingTextObject = null,
+
+    const Mode = enum {
+        normal,
+        visual,
+        visual_line,
+        visual_block,
+    };
+
+    const PendingYank = enum {
+        operator,
+        inside,
+        around,
+        find_forward,
+        till_forward,
+        find_backward,
+        till_backward,
+    };
+
+    const PendingCharMotion = enum {
+        find_forward,
+        till_forward,
+        find_backward,
+        till_backward,
+    };
+
+    const PendingTextObject = enum {
+        inside,
+        around,
+    };
+
+    fn deinit(self: *ScrollbackMode, screen: *terminal.Screen) void {
+        screen.pages.untrackPin(self.cursor);
+        screen.pages.untrackPin(self.anchor);
+    }
+
+    fn selection(self: ScrollbackMode, screen: *const terminal.Screen) terminal.Selection {
+        return switch (self.mode) {
+            .normal => terminal.Selection.init(self.cursor.*, self.cursor.*, false),
+            .visual => terminal.Selection.init(self.anchor.*, self.cursor.*, false),
+            .visual_block => terminal.Selection.init(self.anchor.*, self.cursor.*, true),
+            .visual_line => line: {
+                var start = self.anchor.*;
+                var end = self.cursor.*;
+                start.x = 0;
+                end.x = screen.pages.cols - 1;
+                break :line terminal.Selection.init(start, end, false);
+            },
+        };
+    }
+
+    fn takeCount(self: *ScrollbackMode) usize {
+        const result = if (self.count == 0) 1 else self.count;
+        self.count = 0;
+        return result;
+    }
+
+    fn clearPending(self: *ScrollbackMode) void {
+        self.pending_g = false;
+        self.pending_yank = null;
+        self.pending_char_motion = null;
+        self.pending_text_object = null;
+        self.count = 0;
+    }
+};
+
+test "scrollback mode visual block creates rectangle selection" {
+    const testing = std.testing;
+
+    var screen = try terminal.Screen.init(testing.allocator, .{
+        .cols = 10,
+        .rows = 5,
+        .max_scrollback = 0,
+    });
+    defer screen.deinit();
+
+    const anchor = try screen.pages.trackPin(screen.pages.pin(.{ .screen = .{
+        .x = 1,
+        .y = 1,
+    } }).?);
+    errdefer screen.pages.untrackPin(anchor);
+    const cursor = try screen.pages.trackPin(screen.pages.pin(.{ .screen = .{
+        .x = 4,
+        .y = 3,
+    } }).?);
+    errdefer screen.pages.untrackPin(cursor);
+
+    var mode: ScrollbackMode = .{
+        .cursor = cursor,
+        .anchor = anchor,
+        .mode = .visual_block,
+    };
+    defer mode.deinit(&screen);
+
+    const sel = mode.selection(&screen);
+    try testing.expect(sel.rectangle);
+    try testing.expect(sel.start().eql(anchor.*));
+    try testing.expect(sel.end().eql(cursor.*));
+}
+
+test "scrollback mode word motions" {
+    const testing = std.testing;
+
+    var screen = try terminal.Screen.init(testing.allocator, .{
+        .cols = 20,
+        .rows = 3,
+        .max_scrollback = 0,
+    });
+    defer screen.deinit();
+
+    try screen.testWriteString("alpha beta gamma");
+
+    const boundaries = [_]u21{ ' ', '\t' };
+    const alpha_start = screen.pages.pin(.{ .screen = .{
+        .x = 0,
+        .y = 0,
+    } }).?;
+    const alpha_mid = screen.pages.pin(.{ .screen = .{
+        .x = 2,
+        .y = 0,
+    } }).?;
+    const alpha_space = screen.pages.pin(.{ .screen = .{
+        .x = 5,
+        .y = 0,
+    } }).?;
+    const beta_mid = screen.pages.pin(.{ .screen = .{
+        .x = 8,
+        .y = 0,
+    } }).?;
+
+    try testing.expectEqual(
+        @as(terminal.size.CellCountInt, 6),
+        scrollbackModeWordForward(alpha_start, &boundaries).x,
+    );
+    try testing.expectEqual(
+        @as(terminal.size.CellCountInt, 6),
+        scrollbackModeWordForward(alpha_mid, &boundaries).x,
+    );
+    try testing.expectEqual(
+        @as(terminal.size.CellCountInt, 4),
+        scrollbackModeWordEnd(alpha_start, &boundaries).x,
+    );
+    try testing.expectEqual(
+        @as(terminal.size.CellCountInt, 6),
+        scrollbackModeWordBackward(beta_mid, &boundaries).x,
+    );
+    try testing.expectEqual(
+        @as(terminal.size.CellCountInt, 0),
+        scrollbackModeWordBackward(alpha_space, &boundaries).x,
+    );
+}
+
+test "scrollback mode ignores standalone modifier key events" {
+    const testing = std.testing;
+
+    try testing.expect(scrollbackModeShouldIgnoreKey(.{
+        .key = .shift_left,
+        .mods = .{ .shift = true },
+    }));
+    try testing.expect(scrollbackModeShouldIgnoreKey(.{
+        .key = .meta_left,
+        .mods = .{ .super = true },
+    }));
+    try testing.expect(!scrollbackModeShouldIgnoreKey(
+        scrollbackModeTextKeyEvent("\"", '"'),
+    ));
+}
+
+test "scrollback mode inner quote text object" {
+    const testing = std.testing;
+
+    var screen = try terminal.Screen.init(testing.allocator, .{
+        .cols = 32,
+        .rows = 3,
+        .max_scrollback = 0,
+    });
+    defer screen.deinit();
+
+    try screen.testWriteString("prefix \"alpha beta\" suffix");
+
+    const cursor = screen.pages.pin(.{ .screen = .{
+        .x = 12,
+        .y = 0,
+    } }).?;
+    const sel = scrollbackModeTextObjectSelection(&screen, cursor, .{
+        .open = '"',
+        .close = '"',
+        .include_delimiters = false,
+        .symmetric = true,
+    }).?;
+
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 8), sel.start().x);
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 17), sel.end().x);
+
+    const contents = try screen.selectionString(testing.allocator, .{
+        .sel = sel,
+        .trim = false,
+    });
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("alpha beta", contents);
+}
+
+test "scrollback mode yank till quote selection" {
+    const testing = std.testing;
+
+    var screen = try terminal.Screen.init(testing.allocator, .{
+        .cols = 32,
+        .rows = 3,
+        .max_scrollback = 0,
+    });
+    defer screen.deinit();
+
+    try screen.testWriteString("prefix \"alpha beta\" suffix");
+
+    const cursor = screen.pages.pin(.{ .screen = .{
+        .x = 0,
+        .y = 0,
+    } }).?;
+    const quote = scrollbackModeTextKeyEvent("\"", '"');
+    const cp = scrollbackModeCharMotionCodepoint(quote).?;
+    const sel = scrollbackModeYankCharMotionSelection(
+        cursor,
+        cp,
+        .till_forward,
+        1,
+    ).?;
+
+    const contents = try screen.selectionString(testing.allocator, .{
+        .sel = sel,
+        .trim = false,
+    });
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("prefix ", contents);
+}
+
+test "scrollback mode character travel motions" {
+    const testing = std.testing;
+
+    var screen = try terminal.Screen.init(testing.allocator, .{
+        .cols = 32,
+        .rows = 3,
+        .max_scrollback = 0,
+    });
+    defer screen.deinit();
+
+    try screen.testWriteString("abc def dbc");
+
+    const start = screen.pages.pin(.{ .screen = .{
+        .x = 0,
+        .y = 0,
+    } }).?;
+    try testing.expectEqual(
+        @as(terminal.size.CellCountInt, 4),
+        scrollbackModeCharMotionTarget(start, 'd', .find_forward, 1).?.x,
+    );
+    try testing.expectEqual(
+        @as(terminal.size.CellCountInt, 3),
+        scrollbackModeCharMotionTarget(start, 'd', .till_forward, 1).?.x,
+    );
+    try testing.expectEqual(
+        @as(terminal.size.CellCountInt, 8),
+        scrollbackModeCharMotionTarget(start, 'd', .find_forward, 2).?.x,
+    );
+
+    const end = screen.pages.pin(.{ .screen = .{
+        .x = 10,
+        .y = 0,
+    } }).?;
+    try testing.expectEqual(
+        @as(terminal.size.CellCountInt, 8),
+        scrollbackModeCharMotionTarget(end, 'd', .find_backward, 1).?.x,
+    );
+    try testing.expectEqual(
+        @as(terminal.size.CellCountInt, 9),
+        scrollbackModeCharMotionTarget(end, 'd', .till_backward, 1).?.x,
+    );
+    try testing.expectEqual(
+        @as(terminal.size.CellCountInt, 4),
+        scrollbackModeCharMotionTarget(end, 'd', .find_backward, 2).?.x,
+    );
+}
+
+test "scrollback mode character travel stays on current row" {
+    const testing = std.testing;
+
+    var screen = try terminal.Screen.init(testing.allocator, .{
+        .cols = 8,
+        .rows = 3,
+        .max_scrollback = 0,
+    });
+    defer screen.deinit();
+
+    try screen.testWriteString("abc\nzzz");
+
+    const cursor = screen.pages.pin(.{ .screen = .{
+        .x = 0,
+        .y = 0,
+    } }).?;
+    try testing.expectEqual(
+        @as(?terminal.Pin, null),
+        scrollbackModeCharMotionTarget(cursor, 'z', .find_forward, 1),
+    );
+}
+
+test "scrollback mode inner quote text object from end of line" {
+    const testing = std.testing;
+
+    var screen = try terminal.Screen.init(testing.allocator, .{
+        .cols = 32,
+        .rows = 3,
+        .max_scrollback = 0,
+    });
+    defer screen.deinit();
+
+    try screen.testWriteString("prefix \"alpha beta\" suffix");
+
+    const cursor = screen.pages.pin(.{ .screen = .{
+        .x = 25,
+        .y = 0,
+    } }).?;
+    const sel = scrollbackModeTextObjectSelection(&screen, cursor, .{
+        .open = '"',
+        .close = '"',
+        .include_delimiters = false,
+        .symmetric = true,
+    }).?;
+
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 8), sel.start().x);
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 17), sel.end().x);
+}
+
+test "scrollback mode inner quote text object before quote pair" {
+    const testing = std.testing;
+
+    var screen = try terminal.Screen.init(testing.allocator, .{
+        .cols = 32,
+        .rows = 3,
+        .max_scrollback = 0,
+    });
+    defer screen.deinit();
+
+    try screen.testWriteString("prefix \"alpha beta\" suffix");
+
+    const cursor = screen.pages.pin(.{ .screen = .{
+        .x = 0,
+        .y = 0,
+    } }).?;
+    const sel = scrollbackModeTextObjectSelection(&screen, cursor, .{
+        .open = '"',
+        .close = '"',
+        .include_delimiters = false,
+        .symmetric = true,
+    }).?;
+
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 8), sel.start().x);
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 17), sel.end().x);
+}
+
+test "scrollback mode inner quote text object on nearest row" {
+    const testing = std.testing;
+
+    var screen = try terminal.Screen.init(testing.allocator, .{
+        .cols = 32,
+        .rows = 5,
+        .max_scrollback = 0,
+    });
+    defer screen.deinit();
+
+    try screen.testWriteString("no quotes\nprefix \"alpha beta\" suffix\nprompt");
+
+    const cursor = screen.pages.pin(.{ .screen = .{
+        .x = 0,
+        .y = 2,
+    } }).?;
+    const sel = scrollbackModeTextObjectSelection(&screen, cursor, .{
+        .open = '"',
+        .close = '"',
+        .include_delimiters = false,
+        .symmetric = true,
+    }).?;
+
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 8), sel.start().x);
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 17), sel.end().x);
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 1), sel.start().y);
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 1), sel.end().y);
+}
+
+test "scrollback mode inner quote text object across rows" {
+    const testing = std.testing;
+
+    var screen = try terminal.Screen.init(testing.allocator, .{
+        .cols = 32,
+        .rows = 5,
+        .max_scrollback = 0,
+    });
+    defer screen.deinit();
+
+    try screen.testWriteString("prefix \"alpha\nbeta\" suffix");
+
+    const cursor = screen.pages.pin(.{ .screen = .{
+        .x = 2,
+        .y = 1,
+    } }).?;
+    try testing.expectEqual(@as(?u21, '"'), scrollbackModePinCodepoint(screen.pages.pin(.{ .screen = .{
+        .x = 7,
+        .y = 0,
+    } }).?));
+    try testing.expectEqual(@as(?u21, '"'), scrollbackModePinCodepoint(screen.pages.pin(.{ .screen = .{
+        .x = 4,
+        .y = 1,
+    } }).?));
+    const left = scrollbackModeFindDelimiterLeftLinear(cursor, '"', true).?;
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 7), left.x);
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 0), left.y);
+    const right = scrollbackModeFindDelimiterRightLinear(left, '"', false).?;
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 4), right.x);
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 1), right.y);
+    const pair = scrollbackModeFindSymmetricDelimiterPairLinear(cursor, '"').?;
+    try testing.expectEqual(left, pair.left);
+    try testing.expectEqual(right, pair.right);
+    const sel = scrollbackModeTextObjectSelection(&screen, cursor, .{
+        .open = '"',
+        .close = '"',
+        .include_delimiters = false,
+        .symmetric = true,
+    }).?;
+
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 8), sel.start().x);
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 0), sel.start().y);
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 3), sel.end().x);
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 1), sel.end().y);
+}
+
+test "scrollback mode around nested bracket text object" {
+    const testing = std.testing;
+
+    var screen = try terminal.Screen.init(testing.allocator, .{
+        .cols = 32,
+        .rows = 3,
+        .max_scrollback = 0,
+    });
+    defer screen.deinit();
+
+    try screen.testWriteString("call(foo[bar])");
+
+    const cursor = screen.pages.pin(.{ .screen = .{
+        .x = 10,
+        .y = 0,
+    } }).?;
+    const sel = scrollbackModeTextObjectSelection(&screen, cursor, .{
+        .open = '(',
+        .close = ')',
+        .include_delimiters = true,
+    }).?;
+
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 4), sel.start().x);
+    try testing.expectEqual(@as(terminal.size.CellCountInt, 13), sel.end().x);
+}
+
+test "scrollback mode text object from shifted quote key event" {
+    const testing = std.testing;
+
+    const obj = scrollbackModeTextObjectFromEvent(.{
+        .key = .quote,
+        .mods = .{ .shift = true },
+    }, false).?;
+
+    try testing.expectEqual(@as(u21, '"'), obj.open);
+    try testing.expectEqual(@as(u21, '"'), obj.close);
+    try testing.expect(!obj.include_delimiters);
+    try testing.expect(obj.symmetric);
+}
+
+test "scrollback mode text object ignores non delimiter text over physical fallback" {
+    const testing = std.testing;
+
+    try testing.expect(scrollbackModeTextObjectFromEvent(.{
+        .key = .digit_2,
+        .mods = .{ .shift = true },
+        .utf8 = "@",
+    }, false) == null);
+
+    const obj = scrollbackModeTextObjectFromEvent(.{
+        .key = .digit_2,
+        .mods = .{ .shift = true },
+        .composing = true,
+    }, false).?;
+
+    try testing.expectEqual(@as(u21, '"'), obj.open);
+    try testing.expectEqual(@as(u21, '"'), obj.close);
+    try testing.expect(obj.symmetric);
+}
+
+test "scrollback mode text input synthesizes modal key events" {
+    const testing = std.testing;
+
+    const y = scrollbackModeTextKeyEvent("y", 'y');
+    try testing.expectEqual(input.Key.key_y, y.key);
+    try testing.expect(!y.mods.shift);
+    try testing.expectEqualStrings("y", y.utf8);
+
+    const i = scrollbackModeTextKeyEvent("i", 'i');
+    try testing.expectEqual(input.Key.key_i, i.key);
+    try testing.expect(!i.mods.shift);
+    try testing.expectEqualStrings("i", i.utf8);
+
+    const quote = scrollbackModeTextKeyEvent("\"", '"');
+    try testing.expectEqual(input.Key.quote, quote.key);
+    try testing.expect(quote.mods.shift);
+    try testing.expectEqualStrings("\"", quote.utf8);
+    try testing.expectEqual(@as(u21, '\''), quote.unshifted_codepoint);
+
+    const visual_line = scrollbackModeTextKeyEvent("V", 'V');
+    try testing.expectEqual(input.Key.key_v, visual_line.key);
+    try testing.expect(visual_line.mods.shift);
+    try testing.expectEqual(@as(u21, 'v'), visual_line.unshifted_codepoint);
+}
+
+test "scrollback mode text object from physical shifted brackets" {
+    const testing = std.testing;
+
+    const brace = scrollbackModeTextObjectFromEvent(.{
+        .key = .bracket_left,
+        .mods = .{ .shift = true },
+    }, true).?;
+    try testing.expectEqual(@as(u21, '{'), brace.open);
+    try testing.expectEqual(@as(u21, '}'), brace.close);
+    try testing.expect(brace.include_delimiters);
+
+    const angle = scrollbackModeTextObjectFromEvent(.{
+        .key = .comma,
+        .mods = .{ .shift = true },
+    }, false).?;
+    try testing.expectEqual(@as(u21, '<'), angle.open);
+    try testing.expectEqual(@as(u21, '>'), angle.close);
+}
 
 /// Mouse state for the surface.
 const Mouse = struct {
@@ -814,6 +1363,10 @@ pub fn deinit(self: *Surface) void {
     self.renderer.deinit();
     self.io_thread.deinit();
     self.mouse.selection_gesture.deinit(&self.io.terminal);
+    if (self.scrollback_mode) |*mode| {
+        mode.deinit(self.io.terminal.screens.active);
+        self.scrollback_mode = null;
+    }
     self.io.deinit();
 
     if (self.inspector) |v| {
@@ -2048,6 +2601,20 @@ pub fn hasSelection(self: *const Surface) bool {
     return self.io.terminal.screens.active.selection != null;
 }
 
+/// Returns true if native scrollback navigation mode is active.
+pub fn scrollbackModeActive(self: *const Surface) bool {
+    self.renderer_state.mutex.lock();
+    defer self.renderer_state.mutex.unlock();
+    return self.scrollback_mode != null;
+}
+
+/// Sends text directly to native scrollback navigation mode.
+pub fn scrollbackModeTextCallback(self: *Surface, text: []const u8) !bool {
+    if (self.scrollback_mode == null) return false;
+    try self.handleScrollbackModeText(text);
+    return true;
+}
+
 /// Returns the selected text. This is allocated.
 pub fn selectionString(self: *Surface, alloc: Allocator) !?[:0]const u8 {
     self.renderer_state.mutex.lock();
@@ -2660,7 +3227,7 @@ pub fn keyCallback(
     self: *Surface,
     event_orig: input.KeyEvent,
 ) !InputEffect {
-    // log.warn("text keyCallback event={}", .{event_orig});
+    // log.debug("text keyCallback event={}", .{event_orig});
 
     // Apply key remappings to transform modifiers before any processing.
     // This allows users to remap modifier keys at the app level.
@@ -2697,6 +3264,13 @@ pub fn keyCallback(
             log.warn("error adding key event to inspector err={}", .{err});
         }
     };
+
+    // While scrollback mode is active, normal keybindings and PTY encoding are
+    // suppressed. The mode owns keyboard input until it exits.
+    if (self.scrollback_mode != null) {
+        try self.handleScrollbackModeKey(event);
+        return .consumed;
+    }
 
     // Handle keybindings first. We need to handle this on all events
     // (press, repeat, release) because a press may perform a binding but
@@ -3293,6 +3867,11 @@ pub fn textCallback(self: *Surface, text: []const u8) !void {
     // Crash metadata in case we crash in here
     crash.sentry.thread_state = self.crashThreadState();
     defer crash.sentry.thread_state = null;
+
+    if (self.scrollback_mode != null) {
+        try self.handleScrollbackModeText(text);
+        return;
+    }
 
     try self.completeClipboardPaste(text, true);
 }
@@ -4772,6 +5351,1663 @@ fn showMouse(self: *Surface) void {
     };
 }
 
+fn enterScrollbackMode(self: *Surface) !bool {
+    if (self.scrollback_mode != null) return false;
+
+    self.renderer_state.mutex.lock();
+    defer self.renderer_state.mutex.unlock();
+
+    const screen: *terminal.Screen = self.io.terminal.screens.active;
+    const start = screen.cursor.page_pin.*;
+    const cursor = try screen.pages.trackPin(start);
+    errdefer screen.pages.untrackPin(cursor);
+    const anchor = try screen.pages.trackPin(start);
+    errdefer screen.pages.untrackPin(anchor);
+
+    self.scrollback_mode = .{
+        .cursor = cursor,
+        .anchor = anchor,
+    };
+    scrollbackModeTraceReset(start);
+    errdefer {
+        if (self.scrollback_mode) |*mode| mode.deinit(screen);
+        self.scrollback_mode = null;
+    }
+
+    self.scrollbackModeScrollCursorIntoViewLocked(&self.scrollback_mode.?);
+    self.scrollbackModeUpdateRendererStateLocked(&self.scrollback_mode.?);
+    try self.setSelection(self.scrollback_mode.?.selection(screen));
+    screen.dirty.selection = true;
+    try self.queueRender();
+
+    return true;
+}
+
+fn exitScrollbackMode(self: *Surface, clear_selection: bool) !void {
+    self.renderer_state.mutex.lock();
+    defer self.renderer_state.mutex.unlock();
+
+    if (self.scrollback_mode) |*mode| {
+        mode.deinit(self.io.terminal.screens.active);
+        self.scrollback_mode = null;
+    }
+    self.renderer_state.scrollback = null;
+
+    if (clear_selection) try self.setSelection(null);
+    self.io.terminal.screens.active.dirty.selection = true;
+    try self.queueRender();
+}
+
+fn handleScrollbackModeKey(
+    self: *Surface,
+    event: input.KeyEvent,
+) !void {
+    if (event.action == .release) return;
+
+    const mode: *ScrollbackMode = &self.scrollback_mode.?;
+    scrollbackModeTraceKey("key", mode, event);
+
+    if (scrollbackModeShouldIgnoreKey(event)) {
+        scrollbackModeTrace("ignore modifier key={s}", .{@tagName(event.key)});
+        return;
+    }
+    if (try self.scrollbackModeHandleExit(mode, event)) return;
+    if (try self.scrollbackModeHandleYank(mode, event)) return;
+    if (try self.scrollbackModeHandleSearch(mode, event)) return;
+    if (mode.pending_char_motion != null) {
+        if (try self.scrollbackModeHandleMovement(mode, event)) return;
+    }
+
+    const mods = event.mods.binding();
+    if (!mods.ctrl and !mods.alt and !mods.super and !mods.shift) {
+        if (scrollbackModeDigit(event)) |digit| {
+            if (digit != 0 or mode.count != 0) {
+                mode.count = @min(mode.count * 10 + digit, 9999);
+                mode.pending_g = false;
+                return;
+            }
+        }
+    }
+
+    if (try self.scrollbackModeHandleVisual(mode, event)) return;
+    if (try self.scrollbackModeHandleTextObjectSelection(mode, event)) return;
+    if (try self.scrollbackModeHandleMovement(mode, event)) return;
+
+    mode.clearPending();
+}
+
+fn handleScrollbackModeText(
+    self: *Surface,
+    text: []const u8,
+) !void {
+    scrollbackModeTrace("text input len={d} text=\"{s}\"", .{ text.len, text });
+
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch {
+            i += 1;
+            continue;
+        };
+        if (i + len > text.len) break;
+
+        const slice = text[i .. i + len];
+        const cp = std.unicode.utf8Decode(slice) catch {
+            i += len;
+            continue;
+        };
+
+        const event = scrollbackModeTextKeyEvent(slice, cp);
+        try self.handleScrollbackModeKey(event);
+
+        i += len;
+        if (self.scrollback_mode == null) break;
+    }
+}
+
+fn scrollbackModeTextKeyEvent(
+    utf8: []const u8,
+    cp: u21,
+) input.KeyEvent {
+    var event: input.KeyEvent = .{
+        .key = .unidentified,
+        .utf8 = utf8,
+        .unshifted_codepoint = cp,
+    };
+
+    if (cp <= std.math.maxInt(u8)) {
+        const byte: u8 = @intCast(cp);
+        if (byte >= 'A' and byte <= 'Z') {
+            const lower = byte + ('a' - 'A');
+            event.key = input.Key.fromASCII(lower) orelse .unidentified;
+            event.mods.shift = true;
+            event.unshifted_codepoint = lower;
+            return event;
+        }
+
+        if (input.Key.fromASCII(byte)) |key| {
+            event.key = key;
+            return event;
+        }
+    }
+
+    switch (cp) {
+        '!' => {
+            event.key = .digit_1;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '1';
+        },
+        '"' => {
+            event.key = .quote;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '\'';
+        },
+        '#' => {
+            event.key = .digit_3;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '3';
+        },
+        '$' => {
+            event.key = .digit_4;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '4';
+        },
+        '%' => {
+            event.key = .digit_5;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '5';
+        },
+        '&' => {
+            event.key = .digit_7;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '7';
+        },
+        '(' => {
+            event.key = .digit_9;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '9';
+        },
+        ')' => {
+            event.key = .digit_0;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '0';
+        },
+        '*' => {
+            event.key = .digit_8;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '8';
+        },
+        '+' => {
+            event.key = .equal;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '=';
+        },
+        ':' => {
+            event.key = .semicolon;
+            event.mods.shift = true;
+            event.unshifted_codepoint = ';';
+        },
+        '<' => {
+            event.key = .comma;
+            event.mods.shift = true;
+            event.unshifted_codepoint = ',';
+        },
+        '>' => {
+            event.key = .period;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '.';
+        },
+        '?' => {
+            event.key = .slash;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '/';
+        },
+        '@' => {
+            event.key = .digit_2;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '2';
+        },
+        '^' => {
+            event.key = .digit_6;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '6';
+        },
+        '_' => {
+            event.key = .minus;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '-';
+        },
+        '{' => {
+            event.key = .bracket_left;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '[';
+        },
+        '|' => {
+            event.key = .backslash;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '\\';
+        },
+        '}' => {
+            event.key = .bracket_right;
+            event.mods.shift = true;
+            event.unshifted_codepoint = ']';
+        },
+        '~' => {
+            event.key = .backquote;
+            event.mods.shift = true;
+            event.unshifted_codepoint = '`';
+        },
+        else => {},
+    }
+
+    return event;
+}
+
+fn scrollbackModeHandleExit(
+    self: *Surface,
+    mode: *ScrollbackMode,
+    event: input.KeyEvent,
+) !bool {
+    const mods = event.mods.binding();
+    const no_alt_super_shift = !mods.alt and !mods.super and !mods.shift;
+
+    if (event.key == .escape or
+        (event.key == .key_q and mods.empty()) or
+        (event.key == .key_c and mods.ctrl and no_alt_super_shift))
+    {
+        try self.exitScrollbackMode(true);
+        return true;
+    }
+
+    _ = mode;
+    return false;
+}
+
+fn scrollbackModeHandleYank(
+    self: *Surface,
+    mode: *ScrollbackMode,
+    event: input.KeyEvent,
+) !bool {
+    const mods = event.mods.binding();
+    if (mods.ctrl or mods.alt or mods.super) return false;
+
+    if (mode.pending_yank) |pending| {
+        if (pending == .operator and event.key == .key_i and !mods.shift) {
+            mode.pending_yank = .inside;
+            mode.pending_g = false;
+            scrollbackModeTrace("yank pending=inside", .{});
+            return true;
+        }
+
+        if (pending == .operator and event.key == .key_a and !mods.shift) {
+            mode.pending_yank = .around;
+            mode.pending_g = false;
+            scrollbackModeTrace("yank pending=around", .{});
+            return true;
+        }
+
+        if (pending == .operator and event.key == .key_f) {
+            mode.pending_yank = if (mods.shift) .find_backward else .find_forward;
+            mode.pending_g = false;
+            scrollbackModeTrace("yank pending=find", .{});
+            return true;
+        }
+
+        if (pending == .operator and event.key == .key_t) {
+            mode.pending_yank = if (mods.shift) .till_backward else .till_forward;
+            mode.pending_g = false;
+            scrollbackModeTrace("yank pending=till", .{});
+            return true;
+        }
+
+        if (pending == .operator and event.key == .key_y and !mods.shift) {
+            {
+                self.renderer_state.mutex.lock();
+                defer self.renderer_state.mutex.unlock();
+
+                const screen: *terminal.Screen = self.io.terminal.screens.active;
+                const count = mode.takeCount();
+                scrollbackModeTrace(
+                    "yank line cursor=({d},{d}) count={d}",
+                    .{ mode.cursor.x, mode.cursor.y, count },
+                );
+                try self.copySelectionToClipboards(
+                    scrollbackModeLineSelectionCount(screen, mode.cursor.*, count),
+                    &.{.standard},
+                    .plain,
+                );
+            }
+
+            try self.exitScrollbackMode(true);
+            return true;
+        }
+
+        if (scrollbackModeYankPendingIsCharMotion(pending)) {
+            const cp = scrollbackModeCharMotionCodepoint(event) orelse {
+                mode.clearPending();
+                return true;
+            };
+
+            {
+                self.renderer_state.mutex.lock();
+                defer self.renderer_state.mutex.unlock();
+
+                const sel = scrollbackModeYankCharMotionSelection(
+                    mode.cursor.*,
+                    cp,
+                    pending,
+                    mode.takeCount(),
+                ) orelse {
+                    mode.clearPending();
+                    return true;
+                };
+                scrollbackModeTraceSelection("yank char motion selection", sel);
+                try self.copySelectionToClipboards(
+                    sel,
+                    &.{.standard},
+                    .plain,
+                );
+            }
+
+            try self.exitScrollbackMode(true);
+            return true;
+        }
+
+        if (pending == .operator) operator: {
+            if (!mods.shift) {
+                if (scrollbackModeDigit(event)) |digit| {
+                    if (digit != 0 or mode.count != 0) {
+                        mode.count = @min(mode.count * 10 + digit, 9999);
+                        mode.pending_g = false;
+                        return true;
+                    }
+                }
+            }
+
+            const motion = scrollbackModeMotionFromEvent(mode, event) orelse break :operator;
+            if (motion == .pending_g) {
+                mode.pending_g = true;
+                return true;
+            }
+
+            {
+                self.renderer_state.mutex.lock();
+                defer self.renderer_state.mutex.unlock();
+
+                const screen: *terminal.Screen = self.io.terminal.screens.active;
+                const count = mode.takeCount();
+                const target = self.scrollbackModeMotionTargetLocked(
+                    screen,
+                    mode.cursor.*,
+                    motion,
+                    count,
+                );
+                const sel = scrollbackModeYankMotionSelection(
+                    screen,
+                    mode.cursor.*,
+                    target,
+                    motion,
+                );
+                scrollbackModeTraceSelection("yank motion selection", sel);
+                try self.copySelectionToClipboards(
+                    sel,
+                    &.{.standard},
+                    .plain,
+                );
+            }
+
+            try self.exitScrollbackMode(true);
+            return true;
+        }
+
+        if (pending == .inside or pending == .around) {
+            const obj = scrollbackModeTextObjectFromEvent(
+                event,
+                pending == .around,
+            ) orelse {
+                scrollbackModeTrace("yank text object event did not map to object", .{});
+                mode.clearPending();
+                return true;
+            };
+            scrollbackModeTraceTextObject("yank text object", obj, mode.cursor.*);
+
+            {
+                self.renderer_state.mutex.lock();
+                defer self.renderer_state.mutex.unlock();
+
+                const screen: *terminal.Screen = self.io.terminal.screens.active;
+                const sel = scrollbackModeTextObjectSelection(
+                    screen,
+                    mode.cursor.*,
+                    obj,
+                ) orelse {
+                    scrollbackModeTraceTextObject("yank text object selection missing", obj, mode.cursor.*);
+                    mode.clearPending();
+                    return true;
+                };
+                scrollbackModeTraceSelection("yank selection", sel);
+                try self.copySelectionToClipboards(
+                    sel,
+                    &.{.standard},
+                    .plain,
+                );
+            }
+
+            try self.exitScrollbackMode(true);
+            return true;
+        }
+
+        mode.clearPending();
+        return true;
+    }
+
+    if (event.key == .key_y and mods.empty()) {
+        if (mode.mode == .normal) {
+            mode.pending_yank = .operator;
+            mode.pending_g = false;
+            scrollbackModeTrace("yank pending=operator", .{});
+            return true;
+        }
+
+        {
+            self.renderer_state.mutex.lock();
+            defer self.renderer_state.mutex.unlock();
+
+            const screen: *terminal.Screen = self.io.terminal.screens.active;
+            const sel = mode.selection(screen);
+            try self.copySelectionToClipboards(
+                sel,
+                &.{.standard},
+                .plain,
+            );
+        }
+
+        try self.exitScrollbackMode(true);
+        return true;
+    }
+
+    return false;
+}
+
+fn scrollbackModeHandleSearch(
+    self: *Surface,
+    mode: *ScrollbackMode,
+    event: input.KeyEvent,
+) !bool {
+    const mods = event.mods.binding();
+    if (mods.ctrl or mods.alt or mods.super) return false;
+
+    if (!mods.shift and event.key == .slash) {
+        mode.clearPending();
+        _ = try self.performBindingAction(.start_search);
+        return true;
+    }
+
+    if (event.utf8.len == 1 and event.utf8[0] == '?') {
+        mode.clearPending();
+        _ = try self.performBindingAction(.start_search);
+        return true;
+    }
+
+    if (event.key == .key_n) {
+        mode.clearPending();
+        _ = try self.performBindingAction(.{ .navigate_search = if (mods.shift)
+            .previous
+        else
+            .next });
+        return true;
+    }
+
+    return false;
+}
+
+fn scrollbackModeHandleVisual(
+    self: *Surface,
+    mode: *ScrollbackMode,
+    event: input.KeyEvent,
+) !bool {
+    const mods = event.mods.binding();
+    if (event.key != .key_v) return false;
+    if (mods.alt or mods.super) return false;
+
+    const new_mode: ScrollbackMode.Mode = if (mods.ctrl and !mods.shift)
+        .visual_block
+    else if (mods.shift and !mods.ctrl)
+        .visual_line
+    else if (!mods.shift and !mods.ctrl)
+        .visual
+    else
+        return false;
+
+    self.renderer_state.mutex.lock();
+    defer self.renderer_state.mutex.unlock();
+
+    mode.mode = if (mode.mode == new_mode) .normal else new_mode;
+    mode.anchor.* = mode.cursor.*;
+    mode.clearPending();
+    try self.scrollbackModeUpdateSelectionLocked(mode);
+    try self.queueRender();
+
+    return true;
+}
+
+fn scrollbackModeHandleTextObjectSelection(
+    self: *Surface,
+    mode: *ScrollbackMode,
+    event: input.KeyEvent,
+) !bool {
+    if (mode.mode == .normal) return false;
+
+    const mods = event.mods.binding();
+    if (mods.ctrl or mods.alt or mods.super) return false;
+
+    if (mode.pending_text_object) |pending| {
+        const obj = scrollbackModeTextObjectFromEvent(
+            event,
+            pending == .around,
+        ) orelse {
+            mode.clearPending();
+            return true;
+        };
+
+        self.renderer_state.mutex.lock();
+        defer self.renderer_state.mutex.unlock();
+
+        const screen: *terminal.Screen = self.io.terminal.screens.active;
+        const sel = scrollbackModeTextObjectSelection(
+            screen,
+            mode.cursor.*,
+            obj,
+        ) orelse {
+            mode.clearPending();
+            return true;
+        };
+
+        mode.mode = .visual;
+        mode.anchor.* = sel.start();
+        mode.cursor.* = sel.end();
+        mode.clearPending();
+        try self.scrollbackModeUpdateSelectionLocked(mode);
+        self.scrollbackModeScrollCursorIntoViewLocked(mode);
+        try self.queueRender();
+
+        return true;
+    }
+
+    if (event.key == .key_i and !mods.shift) {
+        mode.pending_text_object = .inside;
+        mode.pending_g = false;
+        mode.pending_yank = null;
+        mode.count = 0;
+        return true;
+    }
+
+    if (event.key == .key_a and !mods.shift) {
+        mode.pending_text_object = .around;
+        mode.pending_g = false;
+        mode.pending_yank = null;
+        mode.count = 0;
+        return true;
+    }
+
+    return false;
+}
+
+fn scrollbackModeHandleMovement(
+    self: *Surface,
+    mode: *ScrollbackMode,
+    event: input.KeyEvent,
+) !bool {
+    if (mode.pending_char_motion) |pending| {
+        const cp = scrollbackModeCharMotionCodepoint(event) orelse {
+            mode.clearPending();
+            return true;
+        };
+
+        self.renderer_state.mutex.lock();
+        defer self.renderer_state.mutex.unlock();
+
+        const count = mode.takeCount();
+        mode.cursor.* = scrollbackModeCharMotionTarget(
+            mode.cursor.*,
+            cp,
+            pending,
+            count,
+        ) orelse {
+            mode.clearPending();
+            return true;
+        };
+
+        mode.clearPending();
+        try self.scrollbackModeUpdateSelectionLocked(mode);
+        self.scrollbackModeScrollCursorIntoViewLocked(mode);
+        try self.queueRender();
+
+        return true;
+    }
+
+    const mods = event.mods.binding();
+    if (!mods.ctrl and !mods.alt and !mods.super) {
+        switch (event.key) {
+            .key_f => {
+                mode.pending_char_motion = if (mods.shift) .find_backward else .find_forward;
+                mode.pending_g = false;
+                mode.pending_yank = null;
+                mode.pending_text_object = null;
+                return true;
+            },
+            .key_t => {
+                mode.pending_char_motion = if (mods.shift) .till_backward else .till_forward;
+                mode.pending_g = false;
+                mode.pending_yank = null;
+                mode.pending_text_object = null;
+                return true;
+            },
+            else => {},
+        }
+    }
+
+    const motion = scrollbackModeMotionFromEvent(mode, event) orelse return false;
+
+    if (motion == .pending_g) {
+        mode.pending_g = true;
+        return true;
+    }
+
+    self.renderer_state.mutex.lock();
+    defer self.renderer_state.mutex.unlock();
+
+    const screen: *terminal.Screen = self.io.terminal.screens.active;
+    mode.cursor.* = self.scrollbackModeMotionTargetLocked(
+        screen,
+        mode.cursor.*,
+        motion,
+        mode.takeCount(),
+    );
+
+    mode.clearPending();
+    try self.scrollbackModeUpdateSelectionLocked(mode);
+    self.scrollbackModeScrollCursorIntoViewLocked(mode);
+    try self.queueRender();
+
+    return true;
+}
+
+fn scrollbackModeUpdateSelectionLocked(
+    self: *Surface,
+    mode: *const ScrollbackMode,
+) !void {
+    const screen: *terminal.Screen = self.io.terminal.screens.active;
+    try self.setSelection(mode.selection(screen));
+    screen.dirty.selection = true;
+    self.scrollbackModeUpdateRendererStateLocked(mode);
+}
+
+fn scrollbackModeUpdateRendererStateLocked(
+    self: *Surface,
+    mode: *const ScrollbackMode,
+) void {
+    self.renderer_state.scrollback = .{ .cursor = mode.cursor.* };
+}
+
+const ScrollbackModeTextObject = struct {
+    open: u21,
+    close: u21,
+    include_delimiters: bool,
+    symmetric: bool = false,
+};
+
+const ScrollbackModeDelimiterPair = struct {
+    left: terminal.Pin,
+    right: terminal.Pin,
+};
+
+const ScrollbackModeMotion = enum {
+    left,
+    down,
+    up,
+    right,
+    line_start,
+    line_end,
+    top,
+    bottom,
+    page_up,
+    page_down,
+    half_page_up,
+    half_page_down,
+    word_forward,
+    word_backward,
+    word_end,
+    pending_g,
+};
+
+const scrollback_mode_trace_path = "/tmp/ghostty-scrollback.log";
+
+fn scrollbackModeTraceReset(cursor: terminal.Pin) void {
+    if (comptime builtin.mode != .Debug) return;
+
+    var file = std.fs.createFileAbsolute(scrollback_mode_trace_path, .{
+        .truncate = true,
+    }) catch return;
+    defer file.close();
+
+    var buf: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &buf,
+        "scrollback enter cursor=({d},{d})\n",
+        .{ cursor.x, cursor.y },
+    ) catch return;
+    file.writeAll(msg) catch return;
+}
+
+fn scrollbackModeTrace(
+    comptime format: []const u8,
+    args: anytype,
+) void {
+    if (comptime builtin.mode != .Debug) return;
+    scrollbackModeTraceWrite("scrollback " ++ format ++ "\n", args);
+}
+
+fn scrollbackModeTraceWrite(
+    comptime format: []const u8,
+    args: anytype,
+) void {
+    if (comptime builtin.mode != .Debug) return;
+
+    var file = std.fs.createFileAbsolute(scrollback_mode_trace_path, .{
+        .truncate = false,
+    }) catch |err| switch (err) {
+        error.PathAlreadyExists => std.fs.openFileAbsolute(
+            scrollback_mode_trace_path,
+            .{ .mode = .read_write },
+        ) catch return,
+        else => return,
+    };
+    defer file.close();
+
+    file.seekFromEnd(0) catch return;
+
+    var buf: [2048]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, format, args) catch return;
+    file.writeAll(msg) catch return;
+}
+
+fn scrollbackModeTraceKey(
+    phase: []const u8,
+    mode: *const ScrollbackMode,
+    event: input.KeyEvent,
+) void {
+    if (comptime builtin.mode != .Debug) return;
+
+    const mods = event.mods.binding();
+    scrollbackModeTraceWrite(
+        "scrollback {s}: mode={s} pending_yank={s} pending_text_object={s} count={d} cursor=({d},{d}) action={s} key={s} shift={} ctrl={} alt={} super={} composing={} utf8_len={d} utf8=\"{s}\" utf8_cp=U+{x} unshifted=U+{x}\n",
+        .{
+            phase,
+            @tagName(mode.mode),
+            scrollbackModePendingYankName(mode.pending_yank),
+            scrollbackModePendingTextObjectName(mode.pending_text_object),
+            mode.count,
+            mode.cursor.x,
+            mode.cursor.y,
+            @tagName(event.action),
+            @tagName(event.key),
+            mods.shift,
+            mods.ctrl,
+            mods.alt,
+            mods.super,
+            event.composing,
+            event.utf8.len,
+            event.utf8,
+            scrollbackModeTraceUtf8Codepoint(event.utf8),
+            event.unshifted_codepoint,
+        },
+    );
+}
+
+fn scrollbackModeShouldIgnoreKey(event: input.KeyEvent) bool {
+    if (!event.key.modifier()) return false;
+    return true;
+}
+
+fn scrollbackModePendingYankName(pending: ?ScrollbackMode.PendingYank) []const u8 {
+    return if (pending) |p| @tagName(p) else "null";
+}
+
+fn scrollbackModePendingTextObjectName(
+    pending: ?ScrollbackMode.PendingTextObject,
+) []const u8 {
+    return if (pending) |p| @tagName(p) else "null";
+}
+
+fn scrollbackModeTraceUtf8Codepoint(utf8: []const u8) u21 {
+    if (utf8.len == 0) return 0;
+    return std.unicode.utf8Decode(utf8) catch 0;
+}
+
+fn scrollbackModeTraceTextObject(
+    phase: []const u8,
+    obj: ScrollbackModeTextObject,
+    cursor: terminal.Pin,
+) void {
+    if (comptime builtin.mode != .Debug) return;
+    scrollbackModeTraceWrite(
+        "scrollback {s}: open=U+{x} close=U+{x} include_delimiters={} symmetric={} cursor=({d},{d})\n",
+        .{
+            phase,
+            obj.open,
+            obj.close,
+            obj.include_delimiters,
+            obj.symmetric,
+            cursor.x,
+            cursor.y,
+        },
+    );
+}
+
+fn scrollbackModeTraceSelection(
+    phase: []const u8,
+    sel: terminal.Selection,
+) void {
+    if (comptime builtin.mode != .Debug) return;
+    scrollbackModeTraceWrite(
+        "scrollback {s}: start=({d},{d}) end=({d},{d}) rectangle={}\n",
+        .{
+            phase,
+            sel.start().x,
+            sel.start().y,
+            sel.end().x,
+            sel.end().y,
+            sel.rectangle,
+        },
+    );
+}
+
+fn scrollbackModeTextObjectFromEvent(
+    event: input.KeyEvent,
+    include_delimiters: bool,
+) ?ScrollbackModeTextObject {
+    const cp = scrollbackModeTextObjectCodepoint(event) orelse return null;
+    return switch (cp) {
+        '"', '\'', '`' => .{
+            .open = cp,
+            .close = cp,
+            .include_delimiters = include_delimiters,
+            .symmetric = true,
+        },
+        '(', ')' => .{
+            .open = '(',
+            .close = ')',
+            .include_delimiters = include_delimiters,
+        },
+        '[', ']' => .{
+            .open = '[',
+            .close = ']',
+            .include_delimiters = include_delimiters,
+        },
+        '{', '}' => .{
+            .open = '{',
+            .close = '}',
+            .include_delimiters = include_delimiters,
+        },
+        '<', '>' => .{
+            .open = '<',
+            .close = '>',
+            .include_delimiters = include_delimiters,
+        },
+        else => null,
+    };
+}
+
+fn scrollbackModeTextObjectCodepoint(event: input.KeyEvent) ?u21 {
+    if (event.utf8.len > 0) utf8: {
+        const cp = std.unicode.utf8Decode(event.utf8) catch break :utf8;
+        if (scrollbackModeIsTextObjectCodepoint(cp)) return cp;
+    }
+
+    const mods = event.mods.binding();
+    if (mods.ctrl or mods.alt or mods.super) return null;
+
+    // Some macOS keyboard layouts send quote-like punctuation as dead-key
+    // composing events, so there may be no UTF-8 text to decode. In that case
+    // fall back to physical keys for the common text-object delimiters.
+    if (event.utf8.len != 0 and !event.composing) return null;
+
+    return switch (event.key) {
+        .quote => if (mods.shift) '"' else '\'',
+        .backquote => '`',
+        .digit_2 => if (mods.shift) '"' else null,
+        .digit_9 => if (mods.shift) '(' else null,
+        .digit_0 => if (mods.shift) ')' else null,
+        .bracket_left => if (mods.shift) '{' else '[',
+        .bracket_right => if (mods.shift) '}' else ']',
+        .comma => if (mods.shift) '<' else null,
+        .period => if (mods.shift) '>' else null,
+        else => null,
+    };
+}
+
+fn scrollbackModeIsTextObjectCodepoint(cp: u21) bool {
+    return switch (cp) {
+        '"', '\'', '`', '(', ')', '[', ']', '{', '}', '<', '>' => true,
+        else => false,
+    };
+}
+
+fn scrollbackModeLineSelection(
+    screen: *const terminal.Screen,
+    cursor: terminal.Pin,
+) terminal.Selection {
+    return scrollbackModeLineSelectionCount(screen, cursor, 1);
+}
+
+fn scrollbackModeLineSelectionCount(
+    screen: *const terminal.Screen,
+    cursor: terminal.Pin,
+    count: usize,
+) terminal.Selection {
+    var start = cursor;
+    var end = if (count > 1)
+        cursor.down(count - 1) orelse
+            (screen.pages.getBottomRight(.screen) orelse cursor)
+    else
+        cursor;
+    start.x = 0;
+    end.x = end.node.data.size.cols - 1;
+    return terminal.Selection.init(start, end, false);
+}
+
+fn scrollbackModeYankMotionSelection(
+    screen: *const terminal.Screen,
+    cursor: terminal.Pin,
+    target: terminal.Pin,
+    motion: ScrollbackModeMotion,
+) terminal.Selection {
+    if (scrollbackModeMotionIsLinewise(motion)) {
+        var start = if (target.before(cursor)) target else cursor;
+        var end = if (target.before(cursor)) cursor else target;
+        start.x = 0;
+        end.x = end.node.data.size.cols - 1;
+        _ = screen;
+        return terminal.Selection.init(start, end, false);
+    }
+
+    var end = target;
+    if (motion == .word_forward and
+        !target.eql(cursor) and
+        !target.before(cursor))
+    {
+        end = target.leftWrap(1) orelse target;
+    }
+
+    _ = screen;
+    return terminal.Selection.init(cursor, end, false);
+}
+
+fn scrollbackModeYankPendingIsCharMotion(
+    pending: ScrollbackMode.PendingYank,
+) bool {
+    return switch (pending) {
+        .find_forward,
+        .till_forward,
+        .find_backward,
+        .till_backward,
+        => true,
+
+        .operator,
+        .inside,
+        .around,
+        => false,
+    };
+}
+
+fn scrollbackModeCharMotionCodepoint(event: input.KeyEvent) ?u21 {
+    if (event.utf8.len > 0) {
+        return std.unicode.utf8Decode(event.utf8) catch null;
+    }
+
+    return switch (event.key) {
+        .quote => if (event.mods.shift) '"' else '\'',
+        .backquote => '`',
+        else => null,
+    };
+}
+
+fn scrollbackModeYankCharMotionSelection(
+    cursor: terminal.Pin,
+    cp: u21,
+    pending: ScrollbackMode.PendingYank,
+    count: usize,
+) ?terminal.Selection {
+    const motion = scrollbackModePendingYankCharMotion(pending) orelse unreachable;
+    const target = scrollbackModeCharMotionTarget(
+        cursor,
+        cp,
+        motion,
+        count,
+    ) orelse return null;
+
+    const start: terminal.Pin, const end: terminal.Pin = switch (pending) {
+        .find_forward, .till_forward => .{ cursor, target },
+        .find_backward, .till_backward => .{ target, cursor },
+        .operator, .inside, .around => unreachable,
+    };
+
+    if (end.before(start)) return null;
+    return terminal.Selection.init(start, end, false);
+}
+
+fn scrollbackModePendingYankCharMotion(
+    pending: ScrollbackMode.PendingYank,
+) ?ScrollbackMode.PendingCharMotion {
+    return switch (pending) {
+        .find_forward => .find_forward,
+        .till_forward => .till_forward,
+        .find_backward => .find_backward,
+        .till_backward => .till_backward,
+        .operator, .inside, .around => null,
+    };
+}
+
+fn scrollbackModeCharMotionTarget(
+    cursor: terminal.Pin,
+    cp: u21,
+    pending: ScrollbackMode.PendingCharMotion,
+    count: usize,
+) ?terminal.Pin {
+    var target = cursor;
+    const search_count = @max(count, 1);
+    for (0..search_count) |_| {
+        target = switch (pending) {
+            .find_forward,
+            .till_forward,
+            => scrollbackModeFindCharForward(target, cp),
+
+            .find_backward,
+            .till_backward,
+            => scrollbackModeFindCharBackward(target, cp),
+        } orelse return null;
+    }
+
+    return switch (pending) {
+        .find_forward,
+        .find_backward,
+        => target,
+
+        .till_forward => target.leftClamp(1),
+        .till_backward => target.rightClamp(1),
+    };
+}
+
+fn scrollbackModeFindCharForward(
+    cursor: terminal.Pin,
+    cp: u21,
+) ?terminal.Pin {
+    var pin = cursor;
+    var x = cursor.x + 1;
+    while (x < cursor.node.data.size.cols) : (x += 1) {
+        pin.x = x;
+        if (scrollbackModePinCodepoint(pin) == cp) return pin;
+    }
+
+    return null;
+}
+
+fn scrollbackModeFindCharBackward(
+    cursor: terminal.Pin,
+    cp: u21,
+) ?terminal.Pin {
+    var pin = cursor;
+    var x = cursor.x;
+    while (x > 0) {
+        x -= 1;
+        pin.x = x;
+        if (scrollbackModePinCodepoint(pin) == cp) return pin;
+    }
+
+    return null;
+}
+
+fn scrollbackModeMotionIsLinewise(motion: ScrollbackModeMotion) bool {
+    return switch (motion) {
+        .down,
+        .up,
+        .page_up,
+        .page_down,
+        .half_page_up,
+        .half_page_down,
+        .top,
+        .bottom,
+        => true,
+
+        .left,
+        .right,
+        .line_start,
+        .line_end,
+        .word_forward,
+        .word_backward,
+        .word_end,
+        .pending_g,
+        => false,
+    };
+}
+
+fn scrollbackModeMotionFromEvent(
+    mode: *const ScrollbackMode,
+    event: input.KeyEvent,
+) ?ScrollbackModeMotion {
+    const mods = event.mods.binding();
+
+    if (!mods.alt and !mods.super and !mods.shift) {
+        if (mods.ctrl) switch (event.key) {
+            .key_b => return .page_up,
+            .key_f => return .page_down,
+            .key_u => return .half_page_up,
+            .key_d => return .half_page_down,
+            else => {},
+        };
+    }
+
+    if (!mods.ctrl and !mods.alt and !mods.super) {
+        switch (event.key) {
+            .arrow_left, .key_h => if (!mods.shift) return .left,
+            .arrow_down, .key_j => if (!mods.shift) return .down,
+            .arrow_up, .key_k => if (!mods.shift) return .up,
+            .arrow_right, .key_l => if (!mods.shift) return .right,
+            .digit_0 => if (!mods.shift) return .line_start,
+            .key_w => if (!mods.shift) return .word_forward,
+            .key_b => if (!mods.shift) return .word_backward,
+            .key_e => if (!mods.shift) return .word_end,
+            .key_g => {
+                if (mods.shift) return .bottom;
+                if (mode.pending_g) return .top;
+                return .pending_g;
+            },
+            else => {},
+        }
+    }
+
+    if (event.utf8.len == 1) switch (event.utf8[0]) {
+        '^' => if (!mods.ctrl and !mods.alt and !mods.super) return .line_start,
+        '$' => if (!mods.ctrl and !mods.alt and !mods.super) return .line_end,
+        else => {},
+    };
+
+    return null;
+}
+
+fn scrollbackModeMotionTargetLocked(
+    self: *Surface,
+    screen: *terminal.Screen,
+    cursor: terminal.Pin,
+    motion: ScrollbackModeMotion,
+    count: usize,
+) terminal.Pin {
+    const rows: usize = @max(1, @as(usize, self.size.grid().rows));
+    const delta = switch (motion) {
+        .page_up, .page_down => rows * count,
+        .half_page_up, .half_page_down => @max(1, rows / 2) * count,
+        else => count,
+    };
+    const cell_delta: terminal.size.CellCountInt = @intCast(@min(
+        delta,
+        std.math.maxInt(terminal.size.CellCountInt),
+    ));
+
+    const target = switch (motion) {
+        .left => cursor.leftClamp(cell_delta),
+        .right => cursor.rightClamp(cell_delta),
+        .up, .page_up, .half_page_up => cursor.up(delta) orelse screen.pages.getTopLeft(.screen),
+        .down, .page_down, .half_page_down => cursor.down(delta) orelse
+            (screen.pages.getBottomRight(.screen) orelse cursor),
+        .line_start => start: {
+            var pin = cursor;
+            pin.x = 0;
+            break :start pin;
+        },
+        .line_end => end: {
+            var pin = cursor;
+            pin.x = pin.node.data.size.cols - 1;
+            break :end pin;
+        },
+        .top => screen.pages.getTopLeft(.screen),
+        .bottom => screen.pages.getBottomRight(.screen) orelse cursor,
+        .word_forward => word: {
+            var pin = cursor;
+            for (0..count) |_| pin = scrollbackModeWordForward(pin, self.config.selection_word_chars);
+            break :word pin;
+        },
+        .word_backward => word: {
+            var pin = cursor;
+            for (0..count) |_| pin = scrollbackModeWordBackward(pin, self.config.selection_word_chars);
+            break :word pin;
+        },
+        .word_end => word: {
+            var pin = cursor;
+            for (0..count) |_| pin = scrollbackModeWordEnd(pin, self.config.selection_word_chars);
+            break :word pin;
+        },
+        .pending_g => unreachable,
+    };
+
+    return scrollbackModeClampPinToRow(target);
+}
+
+fn scrollbackModeTextObjectSelection(
+    screen: *const terminal.Screen,
+    cursor: terminal.Pin,
+    obj: ScrollbackModeTextObject,
+) ?terminal.Selection {
+    const pair: ScrollbackModeDelimiterPair = if (obj.symmetric)
+        scrollbackModeFindNearestSymmetricDelimiterPair(
+            screen,
+            cursor,
+            obj.open,
+        ) orelse return null
+    else paired: {
+        const left = scrollbackModeFindPairedDelimiterLeft(
+            cursor,
+            obj.open,
+            obj.close,
+        ) orelse return null;
+        const right = scrollbackModeFindPairedDelimiterRight(
+            left,
+            obj.open,
+            obj.close,
+        ) orelse return null;
+        if (!cursor.isBetween(left, right)) return null;
+        break :paired .{ .left = left, .right = right };
+    };
+
+    if (obj.include_delimiters) {
+        return terminal.Selection.init(pair.left, pair.right, false);
+    }
+
+    const start = pair.left.rightWrap(1) orelse return null;
+    const end = pair.right.leftWrap(1) orelse return null;
+    if (end.before(start)) return null;
+
+    return terminal.Selection.init(start, end, false);
+}
+
+fn scrollbackModeFindNearestSymmetricDelimiterPair(
+    screen: *const terminal.Screen,
+    cursor: terminal.Pin,
+    delimiter: u21,
+) ?ScrollbackModeDelimiterPair {
+    if (scrollbackModeFindSymmetricDelimiterPair(cursor, delimiter)) |pair| return pair;
+
+    var up: ?terminal.Pin = cursor.up(1);
+    var down: ?terminal.Pin = cursor.down(1);
+    while (up != null or down != null) {
+        if (up) |pin| {
+            if (scrollbackModeFindSymmetricDelimiterPair(
+                scrollbackModeClampPinToRow(pin),
+                delimiter,
+            )) |pair| return pair;
+            up = pin.up(1);
+        }
+
+        if (down) |pin| {
+            if (scrollbackModeFindSymmetricDelimiterPair(
+                scrollbackModeClampPinToRow(pin),
+                delimiter,
+            )) |pair| return pair;
+            down = pin.down(1);
+        }
+    }
+
+    return scrollbackModeFindSymmetricDelimiterPairLinear(cursor, delimiter) orelse
+        scrollbackModeFindSymmetricDelimiterPairByScan(screen, cursor, delimiter);
+}
+
+fn scrollbackModeClampPinToRow(pin: terminal.Pin) terminal.Pin {
+    var result = pin;
+    result.x = @min(result.x, result.node.data.size.cols - 1);
+    return result;
+}
+
+fn scrollbackModeFindSymmetricDelimiterPair(
+    cursor: terminal.Pin,
+    delimiter: u21,
+) ?ScrollbackModeDelimiterPair {
+    var pending_left: ?terminal.Pin = null;
+    var before: ?ScrollbackModeDelimiterPair = null;
+    var after: ?ScrollbackModeDelimiterPair = null;
+
+    var pin = cursor;
+    var x: terminal.size.CellCountInt = 0;
+    while (x < cursor.node.data.size.cols) : (x += 1) {
+        pin.x = x;
+        if (scrollbackModePinCodepoint(pin) != delimiter) continue;
+
+        if (pending_left) |left| {
+            const pair: ScrollbackModeDelimiterPair = .{
+                .left = left,
+                .right = pin,
+            };
+            if (cursor.isBetween(pair.left, pair.right)) return pair;
+            if (pair.right.x < cursor.x) before = pair;
+            if (pair.left.x > cursor.x and after == null) after = pair;
+            pending_left = null;
+        } else {
+            pending_left = pin;
+        }
+    }
+
+    return before orelse after;
+}
+
+fn scrollbackModeFindSymmetricDelimiterPairLinear(
+    cursor: terminal.Pin,
+    delimiter: u21,
+) ?ScrollbackModeDelimiterPair {
+    if (scrollbackModeFindDelimiterLeftLinear(cursor, delimiter, true)) |left| {
+        if (scrollbackModeFindDelimiterRightLinear(left, delimiter, false)) |right| {
+            const pair: ScrollbackModeDelimiterPair = .{
+                .left = left,
+                .right = right,
+            };
+            if (cursor.isBetween(pair.left, pair.right)) return pair;
+        }
+    }
+
+    const before: ?ScrollbackModeDelimiterPair = before: {
+        const right = scrollbackModeFindDelimiterLeftLinear(cursor, delimiter, false) orelse
+            break :before null;
+        const left = scrollbackModeFindDelimiterLeftLinear(right, delimiter, false) orelse
+            break :before null;
+        break :before .{ .left = left, .right = right };
+    };
+
+    const after: ?ScrollbackModeDelimiterPair = after: {
+        const left = scrollbackModeFindDelimiterRightLinear(cursor, delimiter, false) orelse
+            break :after null;
+        const right = scrollbackModeFindDelimiterRightLinear(left, delimiter, false) orelse
+            break :after null;
+        break :after .{ .left = left, .right = right };
+    };
+
+    return before orelse after;
+}
+
+fn scrollbackModeFindDelimiterLeftLinear(
+    cursor: terminal.Pin,
+    delimiter: u21,
+    include_current: bool,
+) ?terminal.Pin {
+    var it = cursor.cellIterator(.left_up, null);
+    if (!include_current) _ = it.next();
+
+    while (it.next()) |pin| {
+        if (scrollbackModePinCodepoint(pin) == delimiter) return pin;
+    }
+
+    return null;
+}
+
+fn scrollbackModeFindDelimiterRightLinear(
+    cursor: terminal.Pin,
+    delimiter: u21,
+    include_current: bool,
+) ?terminal.Pin {
+    var it = cursor.cellIterator(.right_down, null);
+    if (!include_current) _ = it.next();
+
+    while (it.next()) |pin| {
+        if (scrollbackModePinCodepoint(pin) == delimiter) return pin;
+    }
+
+    return null;
+}
+
+fn scrollbackModeFindSymmetricDelimiterPairByScan(
+    screen: *const terminal.Screen,
+    cursor: terminal.Pin,
+    delimiter: u21,
+) ?ScrollbackModeDelimiterPair {
+    const top = screen.pages.getTopLeft(.screen);
+    const bottom = screen.pages.getBottomRight(.screen) orelse return null;
+
+    var pending_left: ?terminal.Pin = null;
+    var before: ?ScrollbackModeDelimiterPair = null;
+    var after: ?ScrollbackModeDelimiterPair = null;
+
+    var it = top.cellIterator(.right_down, bottom);
+    while (it.next()) |pin| {
+        if (scrollbackModePinCodepoint(pin) != delimiter) continue;
+
+        if (pending_left) |left| {
+            const pair: ScrollbackModeDelimiterPair = .{
+                .left = left,
+                .right = pin,
+            };
+
+            if (cursor.isBetween(pair.left, pair.right)) return pair;
+            if (pair.right.before(cursor)) {
+                before = pair;
+            } else if (cursor.before(pair.left) and after == null) {
+                after = pair;
+            }
+
+            pending_left = null;
+        } else {
+            pending_left = pin;
+        }
+    }
+
+    return before orelse after;
+}
+
+fn scrollbackModeFindSymmetricDelimiterLeft(
+    cursor: terminal.Pin,
+    delimiter: u21,
+) ?terminal.Pin {
+    const current_is_delimiter = scrollbackModePinCodepoint(cursor) == delimiter;
+    var x = if (current_is_delimiter and cursor.x > 0) cursor.x - 1 else cursor.x;
+
+    while (true) {
+        var pin = cursor;
+        pin.x = x;
+        if (scrollbackModePinCodepoint(pin) == delimiter) return pin;
+        if (x == 0) break;
+        x -= 1;
+    }
+
+    if (current_is_delimiter) return cursor;
+    return null;
+}
+
+fn scrollbackModeFindSymmetricDelimiterRight(
+    left: terminal.Pin,
+    delimiter: u21,
+) ?terminal.Pin {
+    var pin = left;
+    var x = left.x + 1;
+    while (x < left.node.data.size.cols) : (x += 1) {
+        pin.x = x;
+        if (scrollbackModePinCodepoint(pin) == delimiter) return pin;
+    }
+
+    return null;
+}
+
+fn scrollbackModeFindPairedDelimiterLeft(
+    cursor: terminal.Pin,
+    open: u21,
+    close_cp: u21,
+) ?terminal.Pin {
+    const current_is_close = scrollbackModePinCodepoint(cursor) == close_cp;
+    var x = if (current_is_close and cursor.x > 0) cursor.x - 1 else cursor.x;
+    var depth: usize = 0;
+
+    while (true) {
+        var pin = cursor;
+        pin.x = x;
+        const cp = scrollbackModePinCodepoint(pin);
+        if (cp == close_cp) {
+            depth += 1;
+        } else if (cp == open) {
+            if (depth == 0) return pin;
+            depth -= 1;
+        }
+
+        if (x == 0) break;
+        x -= 1;
+    }
+
+    return null;
+}
+
+fn scrollbackModeFindPairedDelimiterRight(
+    left: terminal.Pin,
+    open: u21,
+    close_cp: u21,
+) ?terminal.Pin {
+    var pin = left;
+    var x = left.x + 1;
+    var depth: usize = 0;
+    while (x < left.node.data.size.cols) : (x += 1) {
+        pin.x = x;
+        const cp = scrollbackModePinCodepoint(pin);
+        if (cp == open) {
+            depth += 1;
+        } else if (cp == close_cp) {
+            if (depth == 0) return pin;
+            depth -= 1;
+        }
+    }
+
+    return null;
+}
+
+fn scrollbackModePinCodepoint(pin: terminal.Pin) ?u21 {
+    const cell = pin.rowAndCell().cell;
+    if (!cell.hasText()) return null;
+    return cell.codepoint();
+}
+
+fn scrollbackModeScrollCursorIntoViewLocked(
+    self: *Surface,
+    mode: *const ScrollbackMode,
+) void {
+    const screen: *terminal.Screen = self.io.terminal.screens.active;
+    const viewport_tl = screen.pages.getTopLeft(.viewport);
+    const viewport_br = screen.pages.getBottomRight(.viewport) orelse return;
+
+    if (mode.cursor.*.isBetween(viewport_tl, viewport_br)) return;
+
+    const target = if (mode.cursor.*.before(viewport_tl))
+        mode.cursor.*
+    else
+        mode.cursor.*.up(screen.pages.rows - 1) orelse mode.cursor.*;
+
+    screen.scroll(.{ .pin = target });
+}
+
+fn scrollbackModeDigit(event: input.KeyEvent) ?usize {
+    return switch (event.key) {
+        .digit_0, .numpad_0 => 0,
+        .digit_1, .numpad_1 => 1,
+        .digit_2, .numpad_2 => 2,
+        .digit_3, .numpad_3 => 3,
+        .digit_4, .numpad_4 => 4,
+        .digit_5, .numpad_5 => 5,
+        .digit_6, .numpad_6 => 6,
+        .digit_7, .numpad_7 => 7,
+        .digit_8, .numpad_8 => 8,
+        .digit_9, .numpad_9 => 9,
+        else => null,
+    };
+}
+
+const ScrollbackModeCellKind = enum {
+    empty,
+    boundary,
+    word,
+};
+
+fn scrollbackModeCellKind(
+    pin: terminal.Pin,
+    boundary_codepoints: []const u21,
+) ScrollbackModeCellKind {
+    const cell = pin.rowAndCell().cell;
+    if (!cell.hasText()) return .empty;
+    return if (std.mem.indexOfScalar(
+        u21,
+        boundary_codepoints,
+        cell.codepoint(),
+    ) != null) .boundary else .word;
+}
+
+fn scrollbackModeWordForward(
+    start: terminal.Pin,
+    boundary_codepoints: []const u21,
+) terminal.Pin {
+    const start_kind = scrollbackModeCellKind(start, boundary_codepoints);
+    var it = start.cellIterator(.right_down, null);
+    _ = it.next(); // consume current cell
+
+    if (start_kind == .word) {
+        while (it.next()) |pin| {
+            if (scrollbackModeCellKind(pin, boundary_codepoints) != .word) break;
+        }
+    }
+
+    while (it.next()) |pin| {
+        if (scrollbackModeCellKind(pin, boundary_codepoints) == .word) return pin;
+    }
+
+    return start;
+}
+
+fn scrollbackModeWordBackward(
+    start: terminal.Pin,
+    boundary_codepoints: []const u21,
+) terminal.Pin {
+    var it = start.cellIterator(.left_up, null);
+    _ = it.next(); // consume current cell
+
+    var found: ?terminal.Pin = null;
+    while (it.next()) |pin| {
+        if (scrollbackModeCellKind(pin, boundary_codepoints) == .word) {
+            found = pin;
+            break;
+        }
+    }
+
+    var result = found orelse return start;
+    while (it.next()) |pin| {
+        if (scrollbackModeCellKind(pin, boundary_codepoints) != .word) break;
+        result = pin;
+    }
+
+    return result;
+}
+
+fn scrollbackModeWordEnd(
+    start: terminal.Pin,
+    boundary_codepoints: []const u21,
+) terminal.Pin {
+    var it = start.cellIterator(.right_down, null);
+    var result = it.next() orelse return start;
+
+    if (scrollbackModeCellKind(result, boundary_codepoints) != .word) {
+        while (it.next()) |pin| {
+            if (scrollbackModeCellKind(pin, boundary_codepoints) == .word) {
+                result = pin;
+                break;
+            }
+        } else return start;
+    }
+
+    while (it.next()) |pin| {
+        if (scrollbackModeCellKind(pin, boundary_codepoints) != .word) break;
+        result = pin;
+    }
+
+    return result;
+}
+
 /// Perform a binding action. A binding is a keybinding. This function
 /// must be called from the GUI thread.
 ///
@@ -5380,6 +7616,8 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             );
             return true;
         },
+
+        .enter_scrollback_mode => return try self.enterScrollbackMode(),
 
         .reset_window_size => return try self.rt_app.performAction(
             .{ .surface = self },
