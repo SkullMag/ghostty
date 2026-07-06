@@ -160,7 +160,7 @@ pub const Command = union(Key) {
     /// https://uapi-group.org/specifications/specs/osc_context/
     context_signal: parsers.context_signal.Command,
 
-    /// Coding agent (e.g. Claude Code) lifecycle state (OSC 777;agent).
+    /// Coding agent lifecycle state (OSC 777;agent).
     /// Reported by a CLI agent via a shell hook so the surface can surface
     /// an activity indicator. Ghostty-specific extension.
     agent_state: AgentState,

@@ -104,7 +104,7 @@ extension Ghostty.Action {
         let progress: UInt8?
     }
 
-    /// The lifecycle state of a coding agent (e.g. Claude Code) running in a
+    /// The lifecycle state of a coding agent running in a
     /// surface, reported via an OSC 777;agent shell hook.
     enum AgentState {
         case idle

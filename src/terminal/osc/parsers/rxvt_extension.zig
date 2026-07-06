@@ -24,7 +24,7 @@ pub fn parse(parser: *Parser, _: ?u8) ?*Command {
     const ext = data[0..k];
 
     // Ghostty extension: OSC 777;agent;<state> reports a coding agent's
-    // lifecycle state (e.g. from a Claude Code shell hook) so the surface
+    // lifecycle state (e.g. from a coding-agent shell hook) so the surface
     // can show an activity indicator. <state> is one of idle|working|
     // waiting|done|end (end is treated as idle/cleared).
     if (std.mem.eql(u8, ext, "agent")) {

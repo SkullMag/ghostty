@@ -28,7 +28,7 @@ class TabSidebarModel: ObservableObject {
         /// Whether this tab is pinned. Pinned tabs are kept at the front of the
         /// tab group.
         let isPinned: Bool
-        /// The aggregated coding-agent (e.g. Claude Code) lifecycle state across
+        /// The aggregated coding-agent lifecycle state across
         /// the tab's surfaces, used to show an animated activity indicator.
         let agentState: Ghostty.Action.AgentState
     }
@@ -745,17 +745,17 @@ struct TerminalTabSidebarView: View {
                 .controlSize(.small)
                 .scaleEffect(0.7)
                 .frame(width: 16, height: 16)
-                .help("Claude Code is working")
+                .help("Coding agent is working")
         case .waiting:
             PulsingDot(color: .orange)
                 .frame(width: 16, height: 16)
-                .help("Claude Code is waiting for input")
+                .help("Coding agent is waiting for input")
         case .done:
             Image(systemName: "checkmark.circle.fill")
                 .imageScale(.small)
                 .foregroundStyle(.green)
                 .frame(width: 16, height: 16)
-                .help("Claude Code finished")
+                .help("Coding agent finished")
         case .idle:
             EmptyView()
         }

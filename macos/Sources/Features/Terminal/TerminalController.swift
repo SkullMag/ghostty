@@ -1132,7 +1132,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
                 model.enableQueue(limit: Int(derivedConfig.macosTabSidebarQueueLimit))
             }
 
-            // Optionally animate coding-agent (e.g. Claude Code) activity.
+            // Optionally animate coding-agent activity.
             if derivedConfig.macosTabSidebarAgentStatus {
                 model.enableAgentStatus()
             }

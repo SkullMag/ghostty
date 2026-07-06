@@ -351,7 +351,7 @@ pub const Action = union(Key) {
     /// the tab list. Currently only implemented on macOS.
     toggle_tab_pin,
 
-    /// A coding agent (e.g. Claude Code) reported a lifecycle state change.
+    /// A coding agent reported a lifecycle state change.
     /// Currently only consumed on macOS (tab sidebar activity indicator).
     agent_state: terminal.osc.Command.AgentState,
 
