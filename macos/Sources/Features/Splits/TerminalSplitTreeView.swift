@@ -87,7 +87,7 @@ private struct TerminalSplitSubtreeView: View {
 }
 
 private struct TerminalSplitLeaf: View {
-    let surfaceView: Ghostty.SurfaceView
+    @ObservedObject var surfaceView: Ghostty.SurfaceView
     let isSplit: Bool
     let action: (TerminalSplitOperation) -> Void
 
@@ -96,9 +96,16 @@ private struct TerminalSplitLeaf: View {
 
     var body: some View {
         GeometryReader { geometry in
-            Ghostty.InspectableSurface(
-                surfaceView: surfaceView,
-                isSplit: isSplit)
+            VStack(spacing: 0) {
+                Ghostty.InspectableSurface(
+                    surfaceView: surfaceView,
+                    isSplit: isSplit)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if isSplit, let title = surfaceView.titleOverride, !title.isEmpty {
+                    TerminalSplitTitleBar(title: title)
+                }
+            }
             .background {
                 // If we're dragging ourself, we hide the entire drop zone. This makes
                 // it so that a released drop animates back to its source properly
@@ -126,8 +133,15 @@ private struct TerminalSplitLeaf: View {
                 }
             }
             .accessibilityElement(children: .contain)
-            .accessibilityLabel("Terminal pane")
+            .accessibilityLabel(accessibilityLabel)
         }
+    }
+
+    private var accessibilityLabel: String {
+        guard let title = surfaceView.titleOverride, !title.isEmpty else {
+            return "Terminal pane"
+        }
+        return "Terminal pane, \(title)"
     }
 
     private enum DropState: Equatable {
@@ -188,6 +202,26 @@ private struct TerminalSplitLeaf: View {
 
             return true
         }
+    }
+}
+
+/// A user-assigned pane name that takes up layout space below the terminal.
+private struct TerminalSplitTitleBar: View {
+    let title: String
+
+    var body: some View {
+        Text(verbatim: title)
+            .font(.system(size: 13, weight: .medium))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, 7)
+            .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
+            .background(.regularMaterial)
+            .overlay(alignment: .top) {
+                Divider()
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 }
 

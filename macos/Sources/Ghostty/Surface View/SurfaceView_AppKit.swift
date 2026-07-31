@@ -247,6 +247,15 @@ extension Ghostty {
         // by the user, this is set to the prior value (which may be empty, but non-nil).
         private var titleFromTerminal: String?
 
+        /// The title manually assigned by the user, if one is active.
+        ///
+        /// The regular `title` property also contains titles reported by terminal
+        /// programs. Split pane labels only want the explicit user override so that
+        /// shell-generated titles don't appear over the terminal contents.
+        var titleOverride: String? {
+            titleFromTerminal == nil ? nil : title
+        }
+
         // The cached contents of the screen.
         private(set) var cachedScreenContents: CachedValue<String>
         private(set) var cachedVisibleContents: CachedValue<String>
