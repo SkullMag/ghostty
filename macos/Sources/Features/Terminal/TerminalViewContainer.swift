@@ -4,7 +4,10 @@ import SwiftUI
 /// Use this container to achieve a glass effect at the window level.
 /// Modifying `NSThemeFrame` can sometimes be unpredictable.
 class TerminalViewContainer: NSView {
+    private static let collapsedSidebarTrafficLightPadding: CGFloat = 4
+
     private let terminalView: NSView
+    private var terminalTopConstraint: NSLayoutConstraint!
 
     /// Combined glass effect and inactive tint overlay view
     private(set) var glassEffectView: NSView?
@@ -63,8 +66,9 @@ class TerminalViewContainer: NSView {
     private func setup() {
         addSubview(terminalView)
         terminalView.translatesAutoresizingMaskIntoConstraints = false
+        terminalTopConstraint = terminalView.topAnchor.constraint(equalTo: topAnchor)
         NSLayoutConstraint.activate([
-            terminalView.topAnchor.constraint(equalTo: topAnchor),
+            terminalTopConstraint,
             terminalView.leadingAnchor.constraint(equalTo: leadingAnchor),
             terminalView.bottomAnchor.constraint(equalTo: bottomAnchor),
             terminalView.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -73,13 +77,41 @@ class TerminalViewContainer: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        updateTerminalTopInsetIfNeeded()
         updateGlassEffectIfNeeded()
         updateGlassEffectTopInsetIfNeeded()
     }
 
     override func layout() {
         super.layout()
+        updateTerminalTopInsetIfNeeded()
         updateGlassEffectTopInsetIfNeeded()
+    }
+
+    /// The left sidebar owns the titlebar area while it is visible, allowing
+    /// terminal content to run all the way to the top of the window. Once the
+    /// sidebar is collapsed, reserve that area so the window controls don't
+    /// overlap terminal text.
+    private func updateTerminalTopInsetIfNeeded() {
+        let topInset: CGFloat
+        if (window as? TerminalWindow)?.derivedConfig.macosTabPosition == .left,
+           let splitVC = window?.contentViewController as? NSSplitViewController,
+           let sidebar = splitVC.splitViewItems.first(where: { $0.behavior == .sidebar }),
+           sidebar.isCollapsed,
+           let closeButton = window?.standardWindowButton(.closeButton),
+           !closeButton.isHiddenOrHasHiddenAncestor {
+            let buttonFrame = convert(closeButton.bounds, from: closeButton)
+            topInset = max(
+                0,
+                bounds.maxY - buttonFrame.minY + Self.collapsedSidebarTrafficLightPadding
+            )
+        } else {
+            topInset = 0
+        }
+
+        if terminalTopConstraint.constant != topInset {
+            terminalTopConstraint.constant = topInset
+        }
     }
 
     func ghosttyConfigDidChange(_ config: Ghostty.Config, preferredBackgroundColor: NSColor?) {
